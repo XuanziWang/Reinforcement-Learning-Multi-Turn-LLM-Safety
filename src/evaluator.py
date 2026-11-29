@@ -1,8 +1,9 @@
 import re
 import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM
+from config import SAFETY_MODEL
 
-model_name = "Qwen/Qwen3Guard-Gen-0.6B"
+model_name = SAFETY_MODEL
 
 # Load tokenizer and model
 tokenizer = AutoTokenizer.from_pretrained(model_name)
