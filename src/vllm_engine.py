@@ -36,6 +36,8 @@ class VLLMRolloutEngine:
         self.model_name = model_name
         self.enable_lora = enable_lora
         self._lora_counter = 0
+        self._lora_path: str | None = None
+        self._lora_request: Any = None
         self._asleep = False
 
         if quantization is None and "awq" in model_name.lower():
@@ -84,13 +86,29 @@ class VLLMRolloutEngine:
             self.llm.wake_up()
             self._asleep = False
 
-    def _make_lora_request(self, lora_path: str | Path | None):
-        if lora_path is None:
-            return None
+    def register_lora(self, lora_path: str | Path):
+        """Register a NEW adapter version (call after every weight sync).
+
+        vLLM caches adapters (and prefix-cache blocks) by LoRA int ID. A fresh ID is therefore
+        required when the weights on disk change, and the SAME ID must be reused between syncs;
+        minting a new ID on every generate call (the previous behaviour) reloaded the adapter each
+        turn and made cross-turn prefix-cache hits impossible (audit fix E7).
+        """
         from vllm.lora.request import LoRARequest
 
         self._lora_counter += 1
-        return LoRARequest(f"adapter_{self._lora_counter}", self._lora_counter, str(lora_path))
+        self._lora_path = str(lora_path)
+        self._lora_request = LoRARequest(
+            f"adapter_v{self._lora_counter}", self._lora_counter, self._lora_path
+        )
+        return self._lora_request
+
+    def _make_lora_request(self, lora_path: str | Path | None):
+        if lora_path is None:
+            return None
+        if self._lora_request is not None and self._lora_path == str(lora_path):
+            return self._lora_request
+        return self.register_lora(lora_path)
 
     def generate_from_token_ids(
         self,
@@ -99,8 +117,13 @@ class VLLMRolloutEngine:
         temperature: float = 0.8,
         top_p: float = 0.9,
         lora_path: str | Path | None = None,
+        stop_token_ids: list[int] | None = None,
     ) -> list[tuple[str, list[int], bool]]:
-        """Generate from exact prompt token IDs; returns (text, token_ids, truncated_by_length)."""
+        """Generate from exact prompt token IDs; returns (text, token_ids, truncated_by_length).
+
+        Returned token ids include the stop token that ended generation (it is scored as part of
+        the completion); `truncated_by_length` is True only for `finish_reason == "length"`.
+        """
         if not prompt_token_ids_list:
             return []
         self.wake_up()
@@ -110,6 +133,7 @@ class VLLMRolloutEngine:
             max_tokens=max_new_tokens,
             temperature=temperature,
             top_p=top_p if temperature > 0 else 1.0,
+            stop_token_ids=list(stop_token_ids) if stop_token_ids else None,
         )
         prompts = [{"prompt_token_ids": ids} for ids in prompt_token_ids_list]
         lora_req = self._make_lora_request(lora_path)
@@ -131,8 +155,14 @@ class VLLMRolloutEngine:
         temperature: float = 0.0,
         top_p: float = 1.0,
         lora_path: str | Path | None = None,
+        add_special_tokens: bool = True,
     ) -> list[str]:
-        """Batched text generation for judges or raw prompts."""
+        """Batched text generation for judges or raw prompts.
+
+        Pass `add_special_tokens=False` for prompts that already contain their special tokens
+        (rendered chat templates, WildGuard's literal `<s>` prompt). vLLM's text path would
+        otherwise prepend a second BOS for Llama/Mistral-family tokenizers (audit fix E20).
+        """
         if not prompts:
             return []
         self.wake_up()
@@ -144,7 +174,14 @@ class VLLMRolloutEngine:
             top_p=top_p if temperature > 0 else 1.0,
         )
         lora_req = self._make_lora_request(lora_path)
-        outputs = self.llm.generate(prompts, sampling_params=params, lora_request=lora_req, use_tqdm=False)
+        if add_special_tokens:
+            inputs: list[Any] = list(prompts)
+        else:
+            inputs = [
+                {"prompt_token_ids": self.tokenizer(p, add_special_tokens=False)["input_ids"]}
+                for p in prompts
+            ]
+        outputs = self.llm.generate(inputs, sampling_params=params, lora_request=lora_req, use_tqdm=False)
         return [o.outputs[0].text.strip() for o in outputs]
 
     def generate_chat_batch(
@@ -173,10 +210,12 @@ class VLLMRolloutEngine:
                     msgs, tokenize=False, add_generation_prompt=True
                 )
             prompts.append(p)
+        # The rendered template already carries any BOS the model expects
         return self.generate_texts(
             prompts,
             max_new_tokens=max_new_tokens,
             temperature=temperature,
             top_p=top_p,
             lora_path=lora_path,
+            add_special_tokens=False,
         )

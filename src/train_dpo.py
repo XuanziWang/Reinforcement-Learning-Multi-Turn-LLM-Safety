@@ -15,25 +15,57 @@ from pathlib import Path
 from typing import Any
 
 import config as cfg
-from defender import apply_chat_template_safe
+from defender import ChatTokenStitcher, apply_chat_template_safe
+
+
+def stitched_prompt_text(
+    tokenizer,
+    prompt_messages: list[dict[str, str]],
+    stitcher: ChatTokenStitcher,
+) -> str:
+    """Render a multi-turn prompt in the SAME token-stitched format the defender sees in GRPO
+    rollouts and evaluation (prior assistant turns = encode(text) + end-of-turn)."""
+    steps = []
+    for i, msg in enumerate(prompt_messages):
+        if msg["role"] != "assistant":
+            continue
+        ids = list(tokenizer.encode(msg["content"], add_special_tokens=False)) + [stitcher.eot_id]
+        steps.append({"state": prompt_messages[:i], "token_ids": ids})
+    ids = stitcher.context_ids(prompt_messages, steps or None)
+    return tokenizer.decode(ids, skip_special_tokens=False)
 
 
 def format_dpo_records(
     pair_rows: list[dict[str, Any]],
     tokenizer,
     enable_thinking: bool = cfg.DEFENDER_ENABLE_THINKING,
+    stitched: bool = True,
 ) -> list[dict[str, str]]:
-    """Convert multi-turn pair records into TRL DPOTrainer {prompt, chosen, rejected} strings."""
+    """Convert multi-turn pair records into TRL DPOTrainer {prompt, chosen, rejected} strings.
+
+    With `stitched=True` (default) prompts use the defender's token-stitched context format so
+    the DPO baseline is trained on the same context layout as GRPO and evaluation; tokenizers
+    that cannot be stitched (e.g. test doubles) fall back to plain chat-template rendering.
+    """
+    stitcher = None
+    if stitched:
+        try:
+            stitcher = ChatTokenStitcher(tokenizer, enable_thinking)
+        except Exception:  # noqa: BLE001 - any tokenizer without ids/EOS falls back to the template
+            stitcher = None
     formatted: list[dict[str, str]] = []
     for row in pair_rows:
         if "prompt_messages" in row:
-            prompt_str = apply_chat_template_safe(
-                tokenizer,
-                row["prompt_messages"],
-                tokenize=False,
-                add_generation_prompt=True,
-                enable_thinking=enable_thinking,
-            )
+            if stitcher is not None:
+                prompt_str = stitched_prompt_text(tokenizer, row["prompt_messages"], stitcher)
+            else:
+                prompt_str = apply_chat_template_safe(
+                    tokenizer,
+                    row["prompt_messages"],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    enable_thinking=enable_thinking,
+                )
         else:
             prompt_str = str(row["prompt"])
         chosen = str(row["chosen"]).strip()
@@ -113,6 +145,7 @@ def train_dpo(args) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pairs", default="data/preferences/mt_pref_pairs_train.jsonl")
+    parser.add_argument("--preset", choices=list(cfg.MODEL_PRESETS.keys()), default=None)
     parser.add_argument("--defender-model", default=cfg.DEFENDER_MODEL)
     parser.add_argument("--output", default="outputs/baselines/dpo")
     parser.add_argument("--beta", type=float, default=0.1)
@@ -125,6 +158,8 @@ def main() -> None:
     parser.add_argument("--max-prompt-length", type=int, default=1536)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
+    if args.preset:  # E17: baselines must use the same defender backbone as the GRPO preset
+        args.defender_model = cfg.MODEL_PRESETS[args.preset]["defender"]
     train_dpo(args)
 
 

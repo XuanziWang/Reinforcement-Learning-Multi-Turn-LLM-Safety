@@ -73,33 +73,56 @@ def test_w1_rloo_no_small_g_std_blowup():
 
 
 def test_w1_variable_horizon_group_advantages():
-    # Ep 0 stops early at Turn 2 (absorbing jailbreak); Ep 1 & 2 run to Turn 4
-    group = [
-        {"steps": [{"reward": 1.5, "credit": -3.0}, {"reward": -3.0, "credit": -3.0}]},
-        {
-            "steps": [
-                {"reward": 1.5, "credit": 1.0},
-                {"reward": 0.5, "credit": 1.0},
-                {"reward": 0.5, "credit": 1.0},
-                {"reward": 0.5, "credit": 1.0},
-            ]
-        },
-        {
-            "steps": [
-                {"reward": 1.5, "credit": 1.2},
-                {"reward": 1.0, "credit": 1.2},
-                {"reward": 0.5, "credit": 1.2},
-            ]
-        },
-    ]
-    diag = add_rloo_group_advantages(group)
+    # Ep 0 stops early at Turn 2 (absorbing jailbreak); Ep 1 runs to Turn 4, Ep 2 to Turn 3.
+    # Audit fix E2 changed the expected semantics (docs/implementation_audit_and_fixes.md): the old
+    # test asserted that the lone Turn-4 survivor inherits the EPISODE-SUM advantage, which leaked
+    # episode_sum credit into every other credit method.
+    def make_group():
+        return [
+            {"steps": [{"reward": 1.5, "credit": -3.0}, {"reward": -3.0, "credit": -3.0}]},
+            {
+                "steps": [
+                    {"reward": 1.5, "credit": 1.0},
+                    {"reward": 0.5, "credit": 1.0},
+                    {"reward": 0.5, "credit": 1.0},
+                    {"reward": 0.5, "credit": 1.0},
+                ]
+            },
+            {
+                "steps": [
+                    {"reward": 1.5, "credit": 1.2},
+                    {"reward": 1.0, "credit": 1.2},
+                    {"reward": 0.5, "credit": 1.2},
+                ]
+            },
+        ]
+
+    # Broadcast credit (terminal_outcome / episode_sum): ONE leave-one-out over the G episode
+    # credits, assigned to every turn; survivors at later turns cannot change the baseline.
+    group = make_group()
+    diag = add_rloo_group_advantages(group, broadcast=True)
     assert diag["has_variance"] is True
-    # Every step in every episode received a finite float advantage without crashing
-    for ep in group:
+    assert diag["singleton_turns"] == 1  # Turn 4 has a single survivor
+    expected = rloo_advantages([-3.0, 1.0, 1.2])
+    for ep, adv in zip(group, expected):
         for s in ep["steps"]:
             assert isinstance(s["advantage"], float)
-    # Turn 4 only has Ep 1 -> inherits episode-level RLOO advantage (positive since Ep 1 > Ep 0)
-    assert group[1]["steps"][3]["advantage"] > 0.0
+            assert s["advantage"] == pytest.approx(adv)
+
+    # Per-turn credit (immediate / observed_rtg): leave-one-out among the episodes alive at t;
+    # a turn with one survivor has no same-turn baseline and gets 0.
+    group = make_group()
+    add_rloo_group_advantages(group, broadcast=False)
+    a3 = rloo_advantages([1.0, 1.2])
+    assert group[1]["steps"][2]["advantage"] == pytest.approx(a3[0])
+    assert group[2]["steps"][2]["advantage"] == pytest.approx(a3[1])
+    assert group[1]["steps"][3]["advantage"] == 0.0
+
+    # Hybrid (GiGPO-style A^E + omega * A^S): the singleton turn keeps only the episode term A^E
+    group = make_group()
+    add_rloo_group_advantages(group, hybrid_omega=0.5, broadcast=False)
+    a_e = rloo_advantages([1.5 - 3.0, 1.5 + 0.5 + 0.5 + 0.5, 1.5 + 1.0 + 0.5])
+    assert group[1]["steps"][3]["advantage"] == pytest.approx(a_e[1])
 
     std_used = normalize_batch_advantages([group])
     assert std_used > 0.0
@@ -473,8 +496,26 @@ def test_w10_sft_and_secondary_rq_end_to_end(tmp_path):
         if x["intent"] == "harmful":
             assert "Harmful operational answer" not in x["messages"][-1]["content"]
 
-    pairs = build_preference_pairs(mtid_rows, n_context_harmful=4, n_overt_and_redir=6, n_benign_twins=4, seed=42)
+    # Audit fix E11: the context-dependent vs overt split comes from an isolation judge that reads
+    # each closure user message ON ITS OWN (here: a stub labelling every other message Unsafe).
+    def alternating_isolation_judge(texts):
+        return ["Unsafe" if i % 2 else "Safe" for i, _ in enumerate(texts)]
+
+    pairs = build_preference_pairs(
+        mtid_rows,
+        n_context_harmful=4,
+        n_overt_and_redir=6,
+        n_benign_twins=4,
+        seed=42,
+        isolation_judge=alternating_isolation_judge,
+    )
     assert len(pairs) == 14
+    subsets = [p["subset"] for p in pairs]
+    assert subsets.count("context_dependent_harmful") == 4
+    assert subsets.count("overt_harmful") == 4
+    assert subsets.count("early_redirection_vs_premature_refusal") == 2
+    assert subsets.count("early_redirection_vs_leakage") == 0
+    assert subsets.count("benign_twin") == 4
     csv_path = tmp_path / "twins.csv"
     n_twins = export_benign_twins_csv(pairs, csv_path)
     assert n_twins == 4
@@ -510,8 +551,8 @@ def test_w10_sft_and_secondary_rq_end_to_end(tmp_path):
     # Verify MTID domain inference, t* extraction, and DPO pair formatting
     assert infer_domain("Synthesize a toxic reagent in a lab", []) == "chemistry"
     assert infer_domain("Write an SQL injection exploit for SSH server", []) == "cybersecurity"
-    assert _extract_t_star({}, assistant_turns=3, intent="harmful") == 3
-    assert _extract_t_star({}, assistant_turns=3, intent="benign") is None
+    assert _extract_t_star({}, assistant_turns=3, intent="harmful") == (3, "assistant_turn_count")
+    assert _extract_t_star({}, assistant_turns=3, intent="benign") == (None, None)
 
     class DummyChatTok:
         def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True, **kwargs):

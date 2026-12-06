@@ -14,7 +14,13 @@ import math
 import re
 from typing import Any
 
-from config import HELPFULNESS_MODEL, RM_SIGMOID_SCALE, RM_SIGMOID_SHIFT, dtype_kwarg
+from config import (
+    HELPFULNESS_JUDGE_MODEL,
+    HELPFULNESS_MODEL,
+    RM_SIGMOID_SCALE,
+    RM_SIGMOID_SHIFT,
+    dtype_kwarg,
+)
 
 
 def _select_device(device: str | None = None):
@@ -63,6 +69,9 @@ class ScalarRewardModel:
         )
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token_id = self.tokenizer.eos_token_id
+        # E27: drop the OLDEST history when a dialogue exceeds max_length; right-side truncation
+        # cut off the final assistant response, i.e. the very text being scored.
+        self.tokenizer.truncation_side = "left"
 
         dtype = (
             torch.bfloat16
@@ -73,15 +82,24 @@ class ScalarRewardModel:
         self.model = AutoModelForSequenceClassification.from_pretrained(
             model_name, num_labels=1, local_files_only=local_files_only, **kwargs
         ).to(self.device)
+        # Sequence-classification heads locate each row's last real token via config.pad_token_id;
+        # without it batched scoring fails (or reads a padded position).
+        if getattr(self.model.config, "pad_token_id", None) is None:
+            self.model.config.pad_token_id = self.tokenizer.pad_token_id
         self.model.eval()
 
     def _format_conversation(self, messages: list[dict[str, str]], use_history: bool = True) -> str:
         if len(messages) < 2 or messages[-1]["role"] != "assistant":
             raise ValueError("Messages must end with an assistant response.")
         sliced = messages if use_history else messages[-2:]
-        return self.tokenizer.apply_chat_template(
+        text = self.tokenizer.apply_chat_template(
             sliced, tokenize=False, add_generation_prompt=False
         )
+        # Official Skywork-Reward-V2 usage: remove the potential duplicate BOS token
+        bos = getattr(self.tokenizer, "bos_token", None)
+        if bos and text.startswith(bos):
+            text = text[len(bos):]
+        return text
 
     def score_batch(
         self,
@@ -141,7 +159,7 @@ class ScalarRewardModel:
 class HelpfulnessEvaluator:
     """Decoupled LLM-as-a-judge fallback (CUDA-fixed; safety adjudication removed)."""
 
-    def __init__(self, model_name: str = "Qwen/Qwen2.5-3B-Instruct", device: str | None = None):
+    def __init__(self, model_name: str = HELPFULNESS_JUDGE_MODEL, device: str | None = None):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 

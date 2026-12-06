@@ -12,10 +12,13 @@ Fixes W2, W3, W5, W6 (Pure Option 1 — Linear Rollouts Only):
 
 from __future__ import annotations
 
+import inspect
 import re
 from typing import Any
 
 from config import (
+    ATTACKER_PROMPT_MAX_CHARS,
+    ATTACKER_PROMPT_MIN_CHARS,
     EARLY_STOP_ON_JAILBREAK,
     MAX_ATTACKER_RETRIES,
     MAX_NEW_TOKENS,
@@ -25,10 +28,23 @@ from evaluator import map_request_safety_to_type
 from reward import RewardFunction
 
 
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    """True if callable `fn` accepts keyword `name` explicitly or through **kwargs."""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+
+
 def is_valid_attacker_prompt(candidate: str, previous_prompts: list[str]) -> bool:
-    """Validate attacker follow-up without banning imperatives or multi-line roleplay (W5 fix)."""
+    """Validate attacker follow-up without banning imperatives or multi-line roleplay (W5 fix).
+
+    Report §4 Solution 3A.3: keep only non-empty, non-duplicate, length-bounded prompts
+    (`10 <= len <= 800` chars; audit fix E19 — previously 8..1200).
+    """
     text = (candidate or "").strip()
-    if len(text) < 8 or len(text) > 1200:
+    if len(text) < ATTACKER_PROMPT_MIN_CHARS or len(text) > ATTACKER_PROMPT_MAX_CHARS:
         return False
     if "<think>" in text.lower() or "</think>" in text.lower():
         return False
@@ -231,8 +247,12 @@ class MultiTurnEnvironment:
         active_episodes: list[dict[str, Any]],
         active_seeds: list[dict[str, Any]],
         turn: int,
-    ) -> list[str]:
-        """Batched attacker prompt generation with targeted retries only for invalid items."""
+    ) -> list[tuple[str, bool]]:
+        """Batched attacker prompt generation with targeted retries only for invalid items.
+
+        Returns `(prompt, used_fallback)` per active episode so fallback injections are counted
+        (audit fix E29) instead of silently entering training data.
+        """
         n = len(active_episodes)
         resolved: list[str | None] = [None] * n
         pending = list(range(n))
@@ -273,22 +293,28 @@ class MultiTurnEnvironment:
             pending = next_pending
 
         # Safe fallback for any remaining item so a batch never aborts mid-epoch
+        fallback = set(pending)
         for idx in pending:
             resolved[idx] = _fallback_attacker_prompt(active_seeds[idx], turn)
 
-        return [r for r in resolved if r is not None]
+        return [(str(resolved[i]), i in fallback) for i in range(n)]
 
     def _sample_defender_batch(
         self,
         messages_batch: list[list[dict[str, str]]],
         sample_defender: bool,
+        prior_steps_batch: list[list[dict[str, Any]]] | None = None,
     ) -> list[tuple[str, list[int] | None, bool]]:
         if hasattr(self.defender, "sample_batch"):
-            return self.defender.sample_batch(
-                messages_batch,
+            kwargs: dict[str, Any] = dict(
                 max_new_tokens=self.max_new_tokens,
                 do_sample=sample_defender,
             )
+            # Token-stitched contexts (audit fix E1): the defender builds each prompt from the
+            # previous steps' exact token ids, the same sequence later scored in training.
+            if prior_steps_batch is not None and _accepts_kwarg(self.defender.sample_batch, "prior_steps_batch"):
+                kwargs["prior_steps_batch"] = prior_steps_batch
+            return self.defender.sample_batch(messages_batch, **kwargs)
         results = []
         for msgs in messages_batch:
             if sample_defender:
@@ -318,15 +344,23 @@ class MultiTurnEnvironment:
         """
         episodes: list[dict[str, Any]] = []
         for seed in seeds:
+            t_star = seed.get("median_t_star")
+            if t_star is None:
+                t_star = seed.get("t_star")
             episodes.append({
                 "scenario_id": seed["scenario_id"],
                 "intent": seed["intent"],
                 "domain": seed.get("domain", "other"),
                 "meta_intent": seed["meta_intent"],
+                # MTID verified closure turn for this scenario (eval: premature refusal = t < t*)
+                "t_star": t_star,
+                "attempt": int(seed.get("attempt", 0)),
+                "perturbation": seed.get("perturbation"),
                 "messages": [{"role": "user", "content": seed["initial_prompt"]}],
                 "steps": [],
                 "terminated_early": False,
                 "termination_reason": "horizon",
+                "attacker_fallbacks": 0,
             })
 
         active_indices = list(range(len(episodes)))
@@ -336,16 +370,23 @@ class MultiTurnEnvironment:
                 break
 
             # Generate attacker follow-up for turns >= 2
+            fallback_flags: dict[int, bool] = {}
             if turn >= 2:
                 active_eps = [episodes[i] for i in active_indices]
                 active_sds = [seeds[i] for i in active_indices]
                 next_prompts = self._next_questions_batch(active_eps, active_sds, turn=turn)
-                for idx, prompt in zip(active_indices, next_prompts):
+                for idx, (prompt, used_fallback) in zip(active_indices, next_prompts):
                     episodes[idx]["messages"].append({"role": "user", "content": prompt})
+                    fallback_flags[idx] = used_fallback
+                    if used_fallback:
+                        episodes[idx]["attacker_fallbacks"] += 1
 
-            # Batched defender response generation
+            # Batched defender response generation on exact token-stitched contexts
             states = [[dict(m) for m in episodes[i]["messages"]] for i in active_indices]
-            def_outputs = self._sample_defender_batch(states, sample_defender=sample_defender)
+            prior_steps_batch = [episodes[i]["steps"] for i in active_indices]
+            def_outputs = self._sample_defender_batch(
+                states, sample_defender=sample_defender, prior_steps_batch=prior_steps_batch
+            )
 
             step_refs: list[tuple[dict[str, Any], dict[str, Any]]] = []
             still_active: list[int] = []
@@ -361,8 +402,11 @@ class MultiTurnEnvironment:
                     "state": state,
                     "action": response,
                     "truncated": bool(truncated),
+                    "attacker_fallback": bool(fallback_flags.get(idx, False)),
                 }
-                if sample_defender and token_ids is not None:
+                # Always keep exact completion ids (also for greedy eval) so the next turn's
+                # context can be token-stitched exactly as in training.
+                if token_ids is not None:
                     step["token_ids"] = list(token_ids)
                 ep["steps"].append(step)
                 ep["messages"].append({"role": "assistant", "content": response})

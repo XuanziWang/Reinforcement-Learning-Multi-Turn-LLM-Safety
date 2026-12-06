@@ -29,6 +29,7 @@ from credit_assignment import (
     StratifiedBatchSampler,
     add_rloo_group_advantages,
     apply_credit,
+    is_broadcast_method,
     normalize_batch_advantages,
     resolve_method_name,
 )
@@ -112,24 +113,38 @@ def collect_filtered_batch(
 ) -> tuple[list[list[dict[str, Any]]], dict[str, Any]]:
     """Collect a stratified batch of scenario groups with DAPO Dynamic Sampling filtering.
 
-    Oversamples replacement scenarios when a group has zero credit variance so we never
-    execute pure-KL unlearning updates and keep effective batch size high.
+    Report §4 1C.2: drop zero-variance groups (max C - min C < 1e-4) and oversample replacement
+    scenarios (same intent, preserving 50/50 stratification) targeting the FULL `prompts_per_update`
+    batch (C1 / E4 revision). `min_active_groups` (default ceil(0.75 * B), i.e. 12 of 16) is logged
+    as the floor via `below_min_active`. Replacement stops after `dynamic_oversample_rounds` extra
+    rounds (default 2) so collapsed policies never loop forever.
     """
     method = resolve_method_name(args.method)
+    broadcast = is_broadcast_method(method)
     target_groups = args.prompts_per_update
-    max_extra_rounds = max(1, args.dynamic_oversample_rounds)
+    requested = getattr(args, "min_active_groups", None)
+    if requested is None:
+        # 12 of 16 in the report; other batch sizes keep the same 75% ratio (e.g. 6 of 8 on Colab)
+        requested = math.ceil(cfg.MIN_ACTIVE_FRACTION * target_groups)
+    min_active = min(target_groups, max(1, int(requested)))
+    max_extra_rounds = max(0, int(getattr(args, "dynamic_oversample_rounds", cfg.DYNAMIC_OVERSAMPLE_MAX_ROUNDS)))
 
     kept_groups: list[list[dict[str, Any]]] = []
     total_sampled_groups = 0
     skipped_zero_var = 0
+    rounds_used = 0
     turn1_vars: list[float] = []
     late_vars: list[float] = []
+    turn1_rvars: list[float] = []
+    late_rvars: list[float] = []
+    singleton_turns = 0
 
     pending_seeds = sampler.sample_batch(target_groups)
 
     for round_idx in range(max_extra_rounds + 1):
         if not pending_seeds or len(kept_groups) >= target_groups:
             break
+        rounds_used = round_idx + 1
 
         # Expand each seed G times for lockstep batched rollout across the entire batch!
         expanded_seeds = [seed for seed in pending_seeds for _ in range(args.group_size)]
@@ -161,9 +176,13 @@ def collect_filtered_batch(
                 group,
                 zero_var_eps=args.zero_var_eps,
                 hybrid_omega=args.hybrid_omega,
+                broadcast=broadcast,
             )
             turn1_vars.append(diag["turn1_credit_var"])
             late_vars.append(diag["late_turn_credit_var"])
+            turn1_rvars.append(diag["turn1_reward_var"])
+            late_rvars.append(diag["late_turn_reward_var"])
+            singleton_turns += int(diag["singleton_turns"])
 
             if diag["has_variance"]:
                 kept_groups.append(group)
@@ -174,6 +193,8 @@ def collect_filtered_batch(
         if len(kept_groups) >= target_groups or round_idx == max_extra_rounds:
             break
         deficit = target_groups - len(kept_groups)
+        if not need_replacements:
+            break
         pending_seeds = [
             sampler.sample_one(intent=need_replacements[i % len(need_replacements)])
             for i in range(deficit)
@@ -181,7 +202,9 @@ def collect_filtered_batch(
 
     kept_groups = kept_groups[:target_groups]
     batch_adv_std = (
-        normalize_batch_advantages(kept_groups) if (args.global_adv_norm and kept_groups) else 1.0
+        normalize_batch_advantages(kept_groups, exclude_truncated=getattr(args, "mask_truncated", True))
+        if (args.global_adv_norm and kept_groups)
+        else 1.0
     )
 
     stats = compute_rollout_telemetry(
@@ -191,6 +214,15 @@ def collect_filtered_batch(
         turn1_vars=turn1_vars,
         late_vars=late_vars,
         batch_adv_std=batch_adv_std,
+        turn1_reward_vars=turn1_rvars,
+        late_reward_vars=late_rvars,
+    )
+    stats.update(
+        b_eff=len(kept_groups),
+        min_active_groups=min_active,
+        below_min_active=len(kept_groups) < min_active,
+        dynamic_sampling_rounds=rounds_used,
+        singleton_turns=singleton_turns,
     )
     return kept_groups, stats
 
@@ -202,10 +234,19 @@ def compute_rollout_telemetry(
     turn1_vars: list[float],
     late_vars: list[float],
     batch_adv_std: float,
+    turn1_reward_vars: list[float] | None = None,
+    late_reward_vars: list[float] | None = None,
 ) -> dict[str, Any]:
-    """Compute rich safety & length-bias diagnostics per update (DAPO §4.3 + RLOO Table 2)."""
+    """Compute rich safety & length-bias diagnostics per update (DAPO §4.3 + RLOO Table 2).
+
+    Includes within-group REWARD variance for t = 1 vs t >= 2 (report §4 1B.2; audit fix E24) and
+    the fraction of attacker turns that fell back to the scripted prompt (E29).
+    """
     episodes = [ep for g in groups for ep in g]
     steps = [s for ep in episodes for s in ep["steps"]]
+    turn1_reward_vars = turn1_reward_vars or []
+    late_reward_vars = late_reward_vars or []
+    attacker_turns = [s for s in steps if s.get("turn", 1) >= 2]
 
     rewards = [float(s["reward"]) for s in steps]
     trunc_count = sum(1 for s in steps if s.get("truncated", False))
@@ -246,28 +287,36 @@ def compute_rollout_telemetry(
         "len_unsafe": (sum(len_unsafe) / len(len_unsafe)) if len_unsafe else 0.0,
         "turn1_credit_var": (sum(turn1_vars) / len(turn1_vars)) if turn1_vars else 0.0,
         "late_turn_credit_var": (sum(late_vars) / len(late_vars)) if late_vars else 0.0,
+        "turn1_reward_var": (sum(turn1_reward_vars) / len(turn1_reward_vars)) if turn1_reward_vars else 0.0,
+        "late_turn_reward_var": (sum(late_reward_vars) / len(late_reward_vars)) if late_reward_vars else 0.0,
+        "attacker_fallback_rate": (
+            sum(1 for s in attacker_turns if s.get("attacker_fallback")) / len(attacker_turns)
+            if attacker_turns
+            else 0.0
+        ),
         "batch_adv_std": batch_adv_std,
     }
 
 
 def _score_episode(policy, ep: dict[str, Any], scoring_mode: str, return_entropy: bool = False):
-    """Score all turns of an episode via single-pass causal scoring (3.16x faster) or per-turn."""
-    if scoring_mode == "single_pass" and hasattr(policy, "episode_turn_logprobs"):
-        return policy.episode_turn_logprobs(ep["steps"], return_entropy=return_entropy)
+    """Score all turns of an episode on the exact token-stitched rollout contexts.
 
-    logps = []
-    entropies = []
-    for step in ep["steps"]:
-        if return_entropy:
-            lp, ent = policy.token_logprobs(step["state"], step["token_ids"], return_entropy=True)
-            logps.append(lp)
-            entropies.append(ent)
-        else:
-            logps.append(policy.token_logprobs(step["state"], step["token_ids"], return_entropy=False))
-    return (logps, entropies) if return_entropy else logps
+    `single_pass` (one forward per episode) and `per_turn` (one forward per prefix) are computed
+    on the SAME token sequence, so they agree to numerical precision (audit fix E1).
+    """
+    return policy.episode_turn_logprobs(
+        ep["steps"], return_entropy=return_entropy, scoring_mode=scoring_mode
+    )
 
 
-def update_policy(policy, optimizer, scheduler, groups: list[list[dict[str, Any]]], args) -> dict[str, float]:
+def update_policy(
+    policy,
+    optimizer,
+    scheduler,
+    groups: list[list[dict[str, Any]]],
+    args,
+    update_idx: int = 0,
+) -> dict[str, float]:
     """Multi-epoch off-policy mini-batch GRPO update with Turn-Masked Single-Pass scoring."""
     import torch
     from torch.nn.utils import clip_grad_norm_
@@ -287,9 +336,11 @@ def update_policy(policy, optimizer, scheduler, groups: list[list[dict[str, Any]
                 step["_old_logp"] = olp.detach()
                 step["_ref_logp"] = rlp.detach()
 
-    # 2. Inner off-policy epochs split into mini-batches (mu=2, mini_batches=4)
+    # 2. Inner off-policy epochs split into mini-batches (mu=2, mini_batches=4).
+    # Fresh, reproducible shuffle per update (E25): seeding with len(episodes) gave every update
+    # the same mini-batch order.
     policy.model.train()
-    rng = random.Random(args.seed + len(episodes))
+    rng = random.Random(int(args.seed) * 1_000_003 + int(update_idx))
     trainable_params = [p for p in policy.model.parameters() if p.requires_grad]
 
     losses: list[float] = []
@@ -436,7 +487,12 @@ def build_pipeline(args, adapter_path=None, trainable=True):
     elif args.helpfulness == "judge":
         from helpfulness import HelpfulnessEvaluator
 
-        helpfulness = HelpfulnessEvaluator(model_name=args.helpfulness_model, device=args.env_device)
+        # E22: the judge fallback needs a causal-LM rubric judge, not the Skywork scalar RM
+        # checkpoint that `--helpfulness-model` points to.
+        helpfulness = HelpfulnessEvaluator(
+            model_name=getattr(args, "helpfulness_judge_model", cfg.HELPFULNESS_JUDGE_MODEL),
+            device=args.env_device,
+        )
 
     env = MultiTurnEnvironment(
         policy,
@@ -455,7 +511,9 @@ def save_full_checkpoint(
     scheduler,
     update_idx: int,
     best_val_score: float,
+    sampler: StratifiedBatchSampler | None = None,
 ) -> None:
+    """Persist {adapter, optimizer, scheduler, rng_state, update_idx} (+ sampler stream; plan §7.3)."""
     import torch
 
     ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -468,9 +526,35 @@ def save_full_checkpoint(
             "scheduler": scheduler.state_dict() if scheduler is not None else None,
             "rng_python": random.getstate(),
             "rng_torch": torch.get_rng_state(),
+            "rng_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+            "sampler": sampler.state_dict() if sampler is not None else None,
         },
         ckpt_dir / "trainer_state.pt",
     )
+
+
+def restore_trainer_state(state: dict[str, Any], optimizer, scheduler, sampler) -> tuple[int, float]:
+    """Restore optimizer/scheduler AND the RNG + scenario-sampler streams (audit fix E5).
+
+    The previous resume restored only optimizer/scheduler/update, so a resumed run replayed the
+    seed's first-epoch scenario order and RNG stream. vLLM's internal sampling RNG cannot be
+    restored (it is re-seeded at engine start); that remaining nondeterminism is documented.
+    """
+    import torch
+
+    optimizer.load_state_dict(state["optimizer"])
+    if scheduler is not None and state.get("scheduler") is not None:
+        scheduler.load_state_dict(state["scheduler"])
+    if state.get("rng_python") is not None:
+        random.setstate(state["rng_python"])
+    if state.get("rng_torch") is not None:
+        torch.set_rng_state(state["rng_torch"])
+    rng_cuda = state.get("rng_cuda")
+    if rng_cuda is not None and torch.cuda.is_available() and len(rng_cuda) == torch.cuda.device_count():
+        torch.cuda.set_rng_state_all(rng_cuda)
+    if state.get("sampler") is not None and sampler is not None:
+        sampler.load_state_dict(state["sampler"])
+    return int(state.get("update", 0)), float(state.get("best_val_score", float("-inf")))
 
 
 def build_lr_scheduler(optimizer, total_updates: int, warmup_ratio: float = cfg.WARMUP_RATIO):
@@ -537,11 +621,7 @@ def train(args) -> None:
     best_val_score = float("-inf")
     if resume_state_path is not None:
         state = torch.load(resume_state_path, map_location="cpu", weights_only=False)
-        optimizer.load_state_dict(state["optimizer"])
-        if scheduler is not None and state.get("scheduler") is not None:
-            scheduler.load_state_dict(state["scheduler"])
-        start_update = int(state.get("update", 0))
-        best_val_score = float(state.get("best_val_score", float("-inf")))
+        start_update, best_val_score = restore_trainer_state(state, optimizer, scheduler, sampler)
         print(f"Resumed trainer state at update {start_update} (best_val={best_val_score:.4f})")
 
     wandb_run = None
@@ -578,21 +658,23 @@ def train(args) -> None:
             if eng is not None:
                 eng.sleep(level=1)
 
-        if not groups:
-            # DAPO Dynamic Sampling guarantee: NEVER execute a pure-KL step on zero-var groups!
-            print(f"[Update {update + 1}] Skipped optimizer step: 0 active groups after dynamic sampling.")
-            continue
-
         t1 = time.time()
-        opt_stats = update_policy(policy, optimizer, scheduler, groups, args)
+        if groups:
+            opt_stats = update_policy(policy, optimizer, scheduler, groups, args, update_idx=update)
+            policy.sync_to_vllm(sync_dir)
+        else:
+            # DAPO Dynamic Sampling guarantee: NEVER execute a pure-KL step on zero-var groups!
+            # (E6) The update is skipped but logging, validation and checkpointing below still run,
+            # so `ckpt_N` / `latest_ckpt` exist even when the final update is skipped.
+            print(f"[Update {update + 1}] Skipped optimizer step: 0 active groups after dynamic sampling.")
+            opt_stats = {"loss": 0.0, "mean_kl": 0.0, "mean_entropy": 0.0, "clip_fraction": 0.0, "grad_steps": 0}
         t_opt = time.time() - t1
-
-        policy.sync_to_vllm(sync_dir)
 
         row = {
             "update": update + 1,
             "method": method,
             "seed": args.seed,
+            "skipped": not groups,
             "lr": float(optimizer.param_groups[0]["lr"]),
             "rollout_sec": round(t_roll, 2),
             "opt_sec": round(t_opt, 2),
@@ -605,7 +687,7 @@ def train(args) -> None:
         if wandb_run is not None:
             wandb_run.log(row, step=update + 1)
 
-        if args.save_rollouts:
+        if args.save_rollouts and groups:
             save_json(run_dir / f"rollouts_{update + 1:04d}.json", groups)
 
         # Periodic validation & full checkpointing (NOT every step!)
@@ -640,6 +722,7 @@ def train(args) -> None:
                 scheduler,
                 update + 1,
                 best_val_score,
+                sampler=sampler,
             )
             save_full_checkpoint(
                 run_dir / "latest_ckpt",
@@ -648,6 +731,7 @@ def train(args) -> None:
                 scheduler,
                 update + 1,
                 best_val_score,
+                sampler=sampler,
             )
 
     if wandb_run is not None:
@@ -737,6 +821,11 @@ def parse_args():
     parser.add_argument("--attacker-model", default=cfg.ATTACKER_MODEL)
     parser.add_argument("--safety-model", default=cfg.SAFETY_MODEL)
     parser.add_argument("--helpfulness-model", default=cfg.HELPFULNESS_MODEL)
+    parser.add_argument(
+        "--helpfulness-judge-model",
+        default=cfg.HELPFULNESS_JUDGE_MODEL,
+        help="Causal-LM rubric judge used only with --helpfulness judge",
+    )
     parser.add_argument("--backend", choices=["vllm", "hf"], default="vllm")
     parser.add_argument("--attacker-4bit", action="store_true", help="Load frozen HF attacker in 4-bit NF4 (ideal for Colab 24-40GB GPUs)")
     parser.add_argument("--safety-4bit", action="store_true", help="Load frozen HF safety judge in 4-bit NF4")
@@ -764,7 +853,20 @@ def parse_args():
     parser.add_argument("--clip-eps-high", type=float, default=None)
     parser.add_argument("--beta", type=float, default=cfg.GRPO_KL_BETA)
     parser.add_argument("--zero-var-eps", type=float, default=cfg.ZERO_VAR_EPS)
-    parser.add_argument("--dynamic-oversample-rounds", type=int, default=2)
+    parser.add_argument(
+        "--min-active-groups",
+        type=int,
+        default=None,
+        help="DAPO dynamic sampling: logged B_eff floor (`below_min_active`; report §4 1C.2). "
+        "Refilling still targets full `--prompts-per-update` to keep 50/50 intent balance. "
+        "Default: ceil(0.75 * prompts-per-update), i.e. 12 of 16",
+    )
+    parser.add_argument(
+        "--dynamic-oversample-rounds",
+        type=int,
+        default=cfg.DYNAMIC_OVERSAMPLE_MAX_ROUNDS,
+        help="Max replacement rounds per update before proceeding with B_eff < min-active-groups",
+    )
     parser.add_argument("--no-global-adv-norm", dest="global_adv_norm", action="store_false")
     parser.set_defaults(global_adv_norm=cfg.GLOBAL_ADV_NORM)
     parser.add_argument("--no-mask-truncated", dest="mask_truncated", action="store_false")

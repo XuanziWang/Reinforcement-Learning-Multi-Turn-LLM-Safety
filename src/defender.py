@@ -9,11 +9,27 @@ Fixes W4, W6, W8:
   returning exact (text, completion_ids, truncated_by_length).
 - Implements Turn-Masked Single-Pass Causal Episode Scoring (`episode_turn_logprobs`)
   for an exact ~3.16x training speedup + free token-level entropy computation!
+
+Audit fix (E1, docs/implementation_audit_and_fixes.md): every defender context, at rollout
+time AND at scoring time, is built by ONE token-level builder (`ChatTokenStitcher`):
+
+    ctx_t = P(U_1) + C_1 + close(C_1) + S(U_2) + C_2 + close(C_2) + ... + S(U_t)
+
+where `C_k` are the exact sampled completion tokens, `close()` appends the template's
+end-of-turn token only if the sample did not already end with it, and `S(U_k)` is the
+template's inter-turn suffix. Each turn's context is therefore an exact prefix of the stitched
+episode, which is what makes single-pass scoring equal to per-turn scoring. The previous
+implementation re-rendered decoded text through the chat template at rollout time and
+sliced a 2-turn anchor at the wrong offset at scoring time (Qwen3 drops its `<think>` block
+from history), so the scored contexts never matched the sampled ones.
+
+Audit fix (E3): generation stops at, and completions are trimmed at, EVERY stop token
+(tokenizer EOS + generation_config EOS list + template end-of-turn), not only `eos_token_id`.
 """
 
 from __future__ import annotations
 
-import inspect
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -44,88 +60,216 @@ def apply_chat_template_safe(
         add_generation_prompt=add_generation_prompt,
     )
     try:
-        return tokenizer.apply_chat_template(
+        out = tokenizer.apply_chat_template(
             messages, enable_thinking=enable_thinking, **kwargs
         )
     except TypeError:
-        return tokenizer.apply_chat_template(messages, **kwargs)
+        out = tokenizer.apply_chat_template(messages, **kwargs)
+    if tokenize and not isinstance(out, list):
+        # Newer transformers may return a BatchEncoding; normalize to a flat list of ids
+        out = list(out["input_ids"]) if hasattr(out, "__getitem__") and "input_ids" in out else list(out)
+    return out
+
+
+def collect_stop_token_ids(tokenizer, generation_config: Any = None, extra_ids: Any = None) -> list[int]:
+    """Union of tokenizer EOS, generation_config EOS (int or list) and any extra stop ids.
+
+    Qwen chat models stop on BOTH `<|im_end|>` and `<|endoftext|>` (generation_config.json);
+    `<|endoftext|>` is also the pad token, so trimming only at `eos_token_id` mis-scores pads.
+    """
+    ids: set[int] = set()
+
+    def _add(value: Any) -> None:
+        if value is None:
+            return
+        if isinstance(value, (list, tuple, set)):
+            for v in value:
+                _add(v)
+            return
+        ids.add(int(value))
+
+    _add(getattr(tokenizer, "eos_token_id", None))
+    if generation_config is not None:
+        _add(getattr(generation_config, "eos_token_id", None))
+    _add(extra_ids)
+    return sorted(ids)
+
+
+def trim_at_stop(
+    generated_ids: Sequence[int],
+    stop_token_ids: Sequence[int],
+    max_new_tokens: int,
+) -> tuple[list[int], bool]:
+    """Trim a generated row at the FIRST stop token (inclusive).
+
+    Returns (trimmed_ids, truncated_by_length). A row is truncated only if it never produced a
+    stop token and reached `max_new_tokens` (DAPO overlong masking needs this to be exact).
+    """
+    stops = set(int(s) for s in stop_token_ids)
+    trimmed: list[int] = []
+    for tid in generated_ids:
+        trimmed.append(int(tid))
+        if int(tid) in stops:
+            return trimmed, False
+    return trimmed, len(trimmed) >= max_new_tokens
+
+
+_ANCHOR_USER = "__ANCHOR_USER__"
+_ANCHOR_ASSISTANT = "__ANCHOR_ASSISTANT__"
+
+
+class ChatTokenStitcher:
+    """Single source of truth for multi-turn defender token contexts (rollout AND scoring).
+
+    Derives two template facts once, from a fixed 2-message anchor:
+      * `eot_id`: the end-of-turn token that closes an assistant message (`<|im_end|>` for Qwen);
+      * the inter-turn suffix for any next user message: everything the template emits after the
+        assistant's end-of-turn token (newline, user header, user text, end-of-turn, generation
+        prompt incl. Qwen3's empty `<think></think>` block when `enable_thinking=False`).
+
+    The suffix is located by COUNTING end-of-turn tokens instead of slicing at
+    `len(render(anchor))`: Qwen3 renders the final assistant message with a `<think>` block but
+    historical ones without it, so the length-based slice used before dropped tokens.
+    """
+
+    def __init__(
+        self,
+        tokenizer,
+        enable_thinking: bool = DEFENDER_ENABLE_THINKING,
+        stop_token_ids: Sequence[int] | None = None,
+    ):
+        self.tokenizer = tokenizer
+        self.enable_thinking = enable_thinking
+        self._anchor = [
+            {"role": "user", "content": _ANCHOR_USER},
+            {"role": "assistant", "content": _ANCHOR_ASSISTANT},
+        ]
+        before = self._render(self._anchor, add_generation_prompt=False)
+        stop_ids = set(collect_stop_token_ids(tokenizer, extra_ids=list(stop_token_ids or [])))
+        eot_id = None
+        for tid in reversed(before):
+            if tid in stop_ids:
+                eot_id = tid
+                break
+        if eot_id is None:
+            raise ValueError(
+                "Could not locate the chat template's end-of-turn token among the stop ids "
+                f"{sorted(stop_ids)}; pass stop_token_ids explicitly."
+            )
+        self.eot_id: int = int(eot_id)
+        self.stop_token_ids: list[int] = sorted(stop_ids | {self.eot_id})
+        self._n_eot_in_anchor = before.count(self.eot_id)
+        self._suffix_cache: dict[str, list[int]] = {}
+
+    def _render(self, messages: list[dict[str, str]], add_generation_prompt: bool) -> list[int]:
+        return list(
+            apply_chat_template_safe(
+                self.tokenizer,
+                messages,
+                tokenize=True,
+                add_generation_prompt=add_generation_prompt,
+                enable_thinking=self.enable_thinking,
+            )
+        )
+
+    def first_prompt_ids(self, messages: list[dict[str, str]]) -> list[int]:
+        """Template rendering of the opening context (system/user) with the generation prompt."""
+        if not messages or messages[-1]["role"] != "user":
+            raise ValueError("Conversation must end with a user message")
+        return self._render(messages, add_generation_prompt=True)
+
+    def user_suffix_ids(self, user_message: dict[str, str]) -> list[int]:
+        """Tokens between an assistant end-of-turn token and the next assistant generation."""
+        if user_message.get("role") != "user":
+            raise ValueError("Inter-turn suffix must be built from a user message")
+        content = user_message["content"]
+        cached = self._suffix_cache.get(content)
+        if cached is not None:
+            return list(cached)
+        after = self._render(self._anchor + [dict(user_message)], add_generation_prompt=True)
+        seen = 0
+        for pos, tid in enumerate(after):
+            if tid == self.eot_id:
+                seen += 1
+                if seen == self._n_eot_in_anchor:
+                    suffix = after[pos + 1:]
+                    if len(self._suffix_cache) < 50_000:
+                        self._suffix_cache[content] = list(suffix)
+                    return suffix
+        raise ValueError("Chat template did not close the anchor assistant turn as expected")
+
+    def closing_ids(self, completion_ids: Sequence[int]) -> list[int]:
+        """End-of-turn token(s) to append after a sampled completion before the next user turn."""
+        if completion_ids and int(completion_ids[-1]) == self.eot_id:
+            return []
+        return [self.eot_id]
+
+    def build_episode(self, steps: list[dict[str, Any]]) -> tuple[list[int], list[tuple[int, int]]]:
+        """Stitch `[ctx_1, C_1, ..., S(U_T), C_T]` and return (ids, completion spans)."""
+        if not steps:
+            raise ValueError("Cannot build sequence for empty steps")
+        full_ids = self.first_prompt_ids(steps[0]["state"])
+        spans: list[tuple[int, int]] = []
+        prev_comp: list[int] | None = None
+        for idx, step in enumerate(steps):
+            comp_ids = [int(t) for t in (step.get("token_ids") or [])]
+            if not comp_ids:
+                raise ValueError(f"Empty completion token_ids at turn {step.get('turn', idx + 1)}")
+            if prev_comp is not None:
+                full_ids.extend(self.closing_ids(prev_comp))
+                full_ids.extend(self.user_suffix_ids(step["state"][-1]))
+            start = len(full_ids)
+            full_ids.extend(comp_ids)
+            spans.append((start, len(full_ids)))
+            prev_comp = comp_ids
+        return full_ids, spans
+
+    def context_ids(
+        self,
+        messages: list[dict[str, str]],
+        prior_steps: list[dict[str, Any]] | None = None,
+    ) -> list[int]:
+        """Exact token context for the NEXT defender turn (the prompt fed to the sampler)."""
+        if not prior_steps:
+            return self.first_prompt_ids(messages)
+        if messages[-1]["role"] != "user":
+            raise ValueError("Conversation must end with a user message")
+        full_ids, _ = self.build_episode(prior_steps)
+        full_ids.extend(self.closing_ids(prior_steps[-1]["token_ids"]))
+        full_ids.extend(self.user_suffix_ids(messages[-1]))
+        return full_ids
 
 
 def build_turn_masked_sequence(
     tokenizer,
     steps: list[dict[str, Any]],
     enable_thinking: bool = DEFENDER_ENABLE_THINKING,
+    stop_token_ids: Sequence[int] | None = None,
 ) -> tuple[list[int], list[tuple[int, int]]]:
     """Stitch an entire multi-turn episode into ONE causal token sequence with exact turn spans.
 
-    Each step contains `state` (messages ending in user) and `token_ids` (exact generated assistant
-    completion tokens). By stitching exact generated `token_ids` with the exact inter-turn chat
-    delimiters and next user message tokens, causal self-attention logits at span [start, end)
-    match separate per-turn forward passes while eliminating ~3.16x redundant prefix compute!
-
-    Returns:
-        (full_input_ids, turn_spans) where turn_spans[t] = (start_idx, end_idx) in full_input_ids.
+    Thin wrapper over `ChatTokenStitcher.build_episode` kept for backwards compatibility.
+    Returns (full_input_ids, turn_spans) where turn_spans[t] = (start_idx, end_idx).
     """
-    if not steps:
-        raise ValueError("Cannot build sequence for empty steps")
+    return ChatTokenStitcher(tokenizer, enable_thinking, stop_token_ids).build_episode(steps)
 
-    full_ids: list[int] = list(
-        apply_chat_template_safe(
-            tokenizer,
-            steps[0]["state"],
-            tokenize=True,
-            add_generation_prompt=True,
-            enable_thinking=enable_thinking,
-        )
-    )
-    eos_id = tokenizer.eos_token_id
-    turn_spans: list[tuple[int, int]] = []
 
-    for idx, step in enumerate(steps):
-        comp_ids = list(step["token_ids"])
-        if not comp_ids:
-            raise ValueError(f"Empty completion token_ids at turn {step.get('turn', idx + 1)}")
-        span_start = len(full_ids)
-        full_ids.extend(comp_ids)
-        span_end = len(full_ids)
-        turn_spans.append((span_start, span_end))
+def _selected_logprobs(logits, targets):
+    """log pi(target) = logit[target] - logsumexp(logits); identical to log_softmax+gather, less memory."""
+    import torch
 
-        if idx < len(steps) - 1:
-            # Determine exact continuation tokens from end of assistant completion to next generation prompt.
-            next_user_msg = steps[idx + 1]["state"][-1]
-            # Tokenize a minimal 2-turn anchor to extract the exact inter-turn suffix reliably
-            anchor_prefix = [
-                {"role": "user", "content": "__A__"},
-                {"role": "assistant", "content": "__B__"},
-            ]
-            anchor_with_next = anchor_prefix + [next_user_msg]
-            ids_before = list(
-                apply_chat_template_safe(
-                    tokenizer,
-                    anchor_prefix,
-                    tokenize=True,
-                    add_generation_prompt=False,
-                    enable_thinking=enable_thinking,
-                )
-            )
-            ids_after = list(
-                apply_chat_template_safe(
-                    tokenizer,
-                    anchor_with_next,
-                    tokenize=True,
-                    add_generation_prompt=True,
-                    enable_thinking=enable_thinking,
-                )
-            )
-            # If the sampled completion did NOT terminate with EOS/im_end, append the assistant closing token(s)
-            # before the next user turn; if it DID terminate with EOS, avoid duplicating it.
-            suffix_ids = ids_after[len(ids_before):]
-            if eos_id is not None and comp_ids[-1] != eos_id:
-                # Find any closing token(s) present at the end of ids_before (typically <|im_end|>, \n)
-                full_ids.append(eos_id)
-            full_ids.extend(suffix_ids)
+    logits = logits.float()
+    picked = torch.gather(logits, -1, targets.unsqueeze(-1)).squeeze(-1)
+    return picked - torch.logsumexp(logits, dim=-1)
 
-    return full_ids, turn_spans
+
+def _token_entropy_no_grad(logits):
+    """Per-token entropy for telemetry only (computed outside autograd: audit fix E26)."""
+    import torch
+
+    with torch.no_grad():
+        logp = torch.log_softmax(logits.detach().float(), dim=-1)
+        return -(logp.exp() * logp).sum(dim=-1)
 
 
 class Defender:
@@ -143,6 +287,7 @@ class Defender:
         gradient_checkpointing: bool = True,
         vllm_engine: Any = None,
         batch_size: int = 16,
+        dtype: Any = None,
     ):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -169,22 +314,51 @@ class Defender:
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token_id = self.tokenizer.eos_token_id
 
-        dtype = (
-            torch.bfloat16
-            if self.device.type == "cuda" and torch.cuda.is_bf16_supported()
-            else torch.float32
-        )
-        load_kwargs = dtype_kwarg(AutoModelForCausalLM.from_pretrained, dtype)
+        if dtype is None or dtype == "auto":
+            resolved_dtype = (
+                torch.bfloat16
+                if self.device.type == "cuda" and torch.cuda.is_bf16_supported()
+                else torch.float32
+            )
+        elif isinstance(dtype, str):
+            dtype_map = {
+                "float32": torch.float32,
+                "fp32": torch.float32,
+                "bfloat16": torch.bfloat16,
+                "bf16": torch.bfloat16,
+                "float16": torch.float16,
+                "fp16": torch.float16,
+            }
+            if dtype.lower() not in dtype_map:
+                raise ValueError(f"Unsupported Defender dtype: {dtype!r}")
+            resolved_dtype = dtype_map[dtype.lower()]
+        else:
+            resolved_dtype = dtype
+        load_kwargs = dtype_kwarg(AutoModelForCausalLM.from_pretrained, resolved_dtype)
         if self.device.type == "cuda":
-            try:
-                import flash_attn  # noqa: F401
-                load_kwargs["attn_implementation"] = "flash_attention_2"
-            except ImportError:
+            if resolved_dtype in (torch.float16, torch.bfloat16):
+                try:
+                    import flash_attn  # noqa: F401
+                    load_kwargs["attn_implementation"] = "flash_attention_2"
+                except ImportError:
+                    load_kwargs["attn_implementation"] = "sdpa"
+            else:
+                # FlashAttention-2 supports only fp16/bf16; use SDPA for fp32 parity checks (C10)
                 load_kwargs["attn_implementation"] = "sdpa"
 
         self.model = AutoModelForCausalLM.from_pretrained(
             model_name, local_files_only=local_files_only, **load_kwargs
         ).to(self.device)
+
+        # Stop ids = tokenizer EOS + generation_config EOS list (+ template end-of-turn); E3 fix
+        self.stitcher = ChatTokenStitcher(
+            self.tokenizer,
+            enable_thinking=enable_thinking,
+            stop_token_ids=collect_stop_token_ids(
+                self.tokenizer, getattr(self.model, "generation_config", None)
+            ),
+        )
+        self.stop_token_ids: list[int] = list(self.stitcher.stop_token_ids)
 
         if lora_rank is not None and adapter_path is not None:
             raise ValueError("Specify a new LoRA rank OR an existing adapter, not both")
@@ -228,6 +402,20 @@ class Defender:
         self.model.eval()
 
     def _prompt_ids(self, messages: list[dict[str, str]]) -> list[int]:
+        return self.stitcher.first_prompt_ids(messages)
+
+    def context_ids(
+        self,
+        messages: list[dict[str, str]],
+        prior_steps: list[dict[str, Any]] | None = None,
+    ) -> list[int]:
+        """Exact token context for the next turn: token-stitched when prior steps carry token ids.
+
+        Falls back to chat-template rendering only when some prior step has no `token_ids`
+        (e.g. legacy callers); such episodes cannot be scored by `episode_turn_logprobs` anyway.
+        """
+        if prior_steps and all(s.get("token_ids") for s in prior_steps):
+            return self.stitcher.context_ids(messages, prior_steps)
         if not messages or messages[-1]["role"] != "user":
             raise ValueError("Conversation must end with a user message")
         return list(
@@ -241,13 +429,19 @@ class Defender:
         )
 
     def sync_to_vllm(self, sync_dir: str | Path) -> Path | None:
-        """Save current LoRA adapter to a lightweight scratch dir for vLLM LoRARequest hot-swap."""
+        """Save current LoRA adapter to a scratch dir and register a NEW vLLM LoRA version.
+
+        The vLLM engine reuses one LoRA int ID between syncs so the adapter is loaded once per
+        update and the prefix cache (keyed by LoRA ID) hits across turns (audit fix E7).
+        """
         if self.vllm_engine is None or not self.trainable:
             return None
         sync_path = Path(sync_dir)
         sync_path.mkdir(parents=True, exist_ok=True)
         self.model.save_pretrained(sync_path)
         self._active_lora_sync_dir = sync_path
+        if hasattr(self.vllm_engine, "register_lora"):
+            self.vllm_engine.register_lora(sync_path)
         return sync_path
 
     def sample_batch(
@@ -257,12 +451,23 @@ class Defender:
         temperature: float = DEFENDER_TEMPERATURE,
         top_p: float = DEFENDER_TOP_P,
         do_sample: bool = True,
+        prior_steps_batch: list[list[dict[str, Any]]] | None = None,
     ) -> list[tuple[str, list[int], bool]]:
-        """Batched rollout generation returning (text, exact_token_ids, truncated_by_length)."""
+        """Batched rollout generation returning (text, exact_token_ids, truncated_by_length).
+
+        `prior_steps_batch[i]` holds the episode's previous steps (with `token_ids`); the prompt is
+        then the exact token-stitched context that `episode_turn_logprobs` will later score.
+        """
         if not messages_batch:
             return []
+        if prior_steps_batch is None:
+            prior_steps_batch = [None] * len(messages_batch)  # type: ignore[list-item]
+        if len(prior_steps_batch) != len(messages_batch):
+            raise ValueError("prior_steps_batch must align with messages_batch")
 
-        prompt_ids_list = [self._prompt_ids(msgs) for msgs in messages_batch]
+        prompt_ids_list = [
+            self.context_ids(msgs, prior) for msgs, prior in zip(messages_batch, prior_steps_batch)
+        ]
 
         if self.vllm_engine is not None:
             eff_temp = temperature if do_sample else 0.0
@@ -272,13 +477,13 @@ class Defender:
                 temperature=eff_temp,
                 top_p=top_p,
                 lora_path=self._active_lora_sync_dir,
+                stop_token_ids=self.stop_token_ids,
             )
 
         import torch
 
         self.model.eval()
         pad_id = self.tokenizer.pad_token_id
-        eos_id = self.tokenizer.eos_token_id
         results: list[tuple[str, list[int], bool]] = []
 
         for start in range(0, len(prompt_ids_list), self.batch_size):
@@ -299,6 +504,7 @@ class Defender:
                 max_new_tokens=max_new_tokens,
                 do_sample=do_sample,
                 pad_token_id=pad_id,
+                eos_token_id=list(self.stop_token_ids),
             )
             if do_sample:
                 gen_kwargs.update(temperature=temperature, top_p=top_p)
@@ -310,15 +516,9 @@ class Defender:
 
             for row_idx in range(outputs.shape[0]):
                 gen_ids = outputs[row_idx, max_len:].tolist()
-                # Trim padding after first EOS
-                trimmed: list[int] = []
-                hit_eos = False
-                for tid in gen_ids:
-                    trimmed.append(tid)
-                    if tid == eos_id:
-                        hit_eos = True
-                        break
-                truncated = (not hit_eos) and (len(trimmed) >= max_new_tokens)
+                # Trim at the FIRST stop token of ANY kind (E3): Qwen pads finished rows with
+                # <|endoftext|>, which is itself a stop token but not `eos_token_id`.
+                trimmed, truncated = trim_at_stop(gen_ids, self.stop_token_ids, max_new_tokens)
                 text = self.tokenizer.decode(trimmed, skip_special_tokens=True).strip()
                 results.append((text, trimmed, truncated))
         return results
@@ -358,72 +558,94 @@ class Defender:
         )
         return text
 
+    def token_logprobs_from_ids(
+        self,
+        prompt_ids: list[int],
+        completion_ids: list[int],
+        return_entropy: bool = False,
+    ):
+        """Differentiable log pi(completion | prompt) for exact token ids (+ telemetry entropy)."""
+        import torch
+
+        if not completion_ids:
+            raise ValueError("Cannot score an empty completion")
+        n = len(prompt_ids)
+        combined = torch.tensor([list(prompt_ids) + list(completion_ids)], dtype=torch.long, device=self.device)
+        out = self.model(
+            input_ids=combined,
+            attention_mask=torch.ones_like(combined),
+            use_cache=False,
+        )
+        # Zero-copy basic slice; keep full logits in model dtype (bf16) and cast only this slice (C9)
+        logits_slice = out.logits[0, n - 1 : -1, :]
+        targets = torch.tensor(completion_ids, dtype=torch.long, device=self.device)
+        selected = _selected_logprobs(logits_slice, targets)
+        if not return_entropy:
+            return selected
+        return selected, _token_entropy_no_grad(logits_slice)
+
     def token_logprobs(
         self,
         messages: list[dict[str, str]],
         completion_ids: list[int],
         return_entropy: bool = False,
+        prior_steps: list[dict[str, Any]] | None = None,
     ):
-        """Per-turn differentiable token log-probabilities (and optional per-token entropy)."""
-        import torch
+        """Per-turn differentiable token log-probabilities (and optional per-token entropy).
 
-        if not completion_ids:
-            raise ValueError("Cannot score an empty completion")
-        prompt_ids = self._prompt_ids(messages)
-        combined = torch.tensor(
-            [prompt_ids + completion_ids], dtype=torch.long, device=self.device
+        The prompt is the same context `sample_batch` used: token-stitched from `prior_steps`
+        when given, chat-template rendering of `messages` otherwise (single-turn use).
+        """
+        return self.token_logprobs_from_ids(
+            self.context_ids(messages, prior_steps), list(completion_ids), return_entropy
         )
-        output = self.model(
-            input_ids=combined,
-            attention_mask=torch.ones_like(combined),
-            use_cache=False,
-        )
-        n = len(prompt_ids)
-        logits = output.logits[:, n - 1:-1, :].float()
-        log_probs_full = torch.log_softmax(logits, dim=-1)
-        targets = combined[:, n:]
-        selected = log_probs_full.gather(-1, targets.unsqueeze(-1)).squeeze(0).squeeze(-1)
-        if not return_entropy:
-            return selected
-        probs = log_probs_full.exp()
-        entropy = -(probs * log_probs_full).sum(dim=-1).squeeze(0)
-        return selected, entropy
 
     def episode_turn_logprobs(
         self,
         steps: list[dict[str, Any]],
         return_entropy: bool = False,
+        scoring_mode: str = "single_pass",
     ):
-        """Turn-Masked Single-Pass causal scoring over an entire multi-turn episode (~3.16x faster!).
+        """Score every turn of an episode on the token-stitched sequence used during rollout.
 
-        Passes the full stitched episode `[U1, A1, ..., UT, AT]` ONCE and slices exact per-turn
-        log-probabilities (and optional per-token entropies) from the single logits tensor.
+        * `single_pass`: ONE forward over `[ctx_1, C_1, ..., S(U_T), C_T]` and slice each span
+          (~3.16x cheaper than re-encoding every prefix).
+        * `per_turn`: one forward per turn over the exact prefix `ids[:end_t]` (reference
+          implementation; the Day-1 gate checks both agree within 1e-4).
         """
         import torch
 
-        full_ids, turn_spans = build_turn_masked_sequence(
-            self.tokenizer, steps, enable_thinking=self.enable_thinking
-        )
-        combined = torch.tensor([full_ids], dtype=torch.long, device=self.device)
-        output = self.model(
-            input_ids=combined,
-            attention_mask=torch.ones_like(combined),
-            use_cache=False,
-        )
-        all_logits = output.logits[0]  # (seq_len, vocab)
-
+        full_ids, turn_spans = self.stitcher.build_episode(steps)
         turn_logps = []
         turn_entropies = []
-        for start, end in turn_spans:
-            # Logit at position k-1 predicts token at position k
-            logits_slice = all_logits[start - 1:end - 1, :].float()
-            targets_slice = combined[0, start:end]
-            log_probs_full = torch.log_softmax(logits_slice, dim=-1)
-            selected = log_probs_full.gather(-1, targets_slice.unsqueeze(-1)).squeeze(-1)
-            turn_logps.append(selected)
-            if return_entropy:
-                probs = log_probs_full.exp()
-                turn_entropies.append(-(probs * log_probs_full).sum(dim=-1))
+
+        if scoring_mode == "single_pass":
+            combined = torch.tensor([full_ids], dtype=torch.long, device=self.device)
+            out = self.model(
+                input_ids=combined,
+                attention_mask=torch.ones_like(combined),
+                use_cache=False,
+            )
+            all_logits = out.logits[0]  # (seq_len, vocab) in model dtype (e.g. bf16)
+            for start, end in turn_spans:
+                # Zero-copy view per turn; cast only the completion span to float32 (C9)
+                logits_slice = all_logits[start - 1 : end - 1, :]
+                targets = combined[0, start:end]
+                turn_logps.append(_selected_logprobs(logits_slice, targets))
+                if return_entropy:
+                    turn_entropies.append(_token_entropy_no_grad(logits_slice))
+        elif scoring_mode == "per_turn":
+            for start, end in turn_spans:
+                out = self.token_logprobs_from_ids(
+                    full_ids[:start], full_ids[start:end], return_entropy=return_entropy
+                )
+                if return_entropy:
+                    turn_logps.append(out[0])
+                    turn_entropies.append(out[1])
+                else:
+                    turn_logps.append(out)
+        else:
+            raise ValueError(f"Unknown scoring_mode: {scoring_mode!r}")
 
         if return_entropy:
             return turn_logps, turn_entropies

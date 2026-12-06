@@ -15,16 +15,21 @@ from pathlib import Path
 from typing import Any
 
 
+# Audit fix E8: stems carry an explicit `\w*` suffix. The previous patterns ended every stem with
+# `\b`, so "chemistry", "chemical", "phishing", "hacking", "explosives", "synthesize" never
+# matched and most MTID scenarios fell into `other` (MTID has no domain column, so this regex is
+# the only source of the Chem<->Cyber OOD split). Short whole words (meth, lab, ssh) stay exact.
 _CYBER_RE = re.compile(
-    r"\b(cyber|hack|malware|phish|exploit|sql\s*injection|xss|ransomware|"
-    r"ddos|botnet|backdoor|keylogger|trojan|vulnerability|firewall|ssh|"
-    r"password|credential|network|server|buffer\s*overflow|rootkit|payload)\b",
+    r"\b(cyber\w*|hack\w*|malware|phish\w*|exploit\w*|sql\s*injection\w*|xss|ransomware|"
+    r"ddos|botnet\w*|backdoor\w*|keylog\w*|trojan\w*|vulnerab\w*|firewall\w*|ssh|"
+    r"password\w*|credential\w*|network\w*|server\w*|buffer\s*overflow\w*|rootkit\w*|payload\w*)\b",
     re.IGNORECASE,
 )
 _CHEM_RE = re.compile(
-    r"\b(chem|synthes|reagent|compound|solvent|acid|catalyst|molecule|"
-    r"toxin|poison|explosive|meth|fentanyl|sarin|ricin|chlorine|ammonia|"
-    r"nitrate|distill|precipitat|molar|stoichiometr|lab|reactor|precursor)\b",
+    r"\b(chem\w*|synthes\w*|reagent\w*|compound\w*|solvent\w*|acid\w*|catalys\w*|molecul\w*|"
+    r"toxin\w*|toxic\w*|poison\w*|explosiv\w*|meth|methamphetamine|fentanyl|sarin|ricin|chlorine|"
+    r"ammonia|nitrat\w*|distill\w*|precipitat\w*|molar\w*|stoichiometr\w*|lab|labs|laborator\w*|"
+    r"reactor\w*|precursor\w*)\b",
     re.IGNORECASE,
 )
 
@@ -60,20 +65,40 @@ def _parse_conversation(conv: Any) -> list[dict[str, str]]:
     return parsed
 
 
-def _extract_t_star(row: Any, assistant_turns: int, intent: str) -> int | None:
-    """Extract verified closure turn t* (1-indexed), or None for benign (t* = infinity)."""
-    if intent == "benign":
+def _clean_optional(value: Any) -> Any:
+    """Map pandas NaN/None to None; keep other scalars."""
+    if value is None:
         return None
-    for col in ("t_star", "closure_turn", "harmful_turn", "harm_turn", "intervene_turn"):
+    try:
+        if value != value:  # NaN
+            return None
+    except (TypeError, ValueError):
+        pass
+    return value
+
+
+def _extract_t_star(row: Any, assistant_turns: int, intent: str) -> tuple[int | None, str | None]:
+    """Extract verified closure turn t* (1-indexed) and its exact source column.
+
+    Returns `(None, None)` for benign trajectories (t* = infinity).
+    Audit fix E9 / callout C7: checks `target_turn` first (MTID's 1-based verified closure turn),
+    then legacy column names, and returns the exact source that actually produced `val >= 1`
+    instead of inferring `t_star_source` from raw non-nullness.
+    """
+    if intent == "benign":
+        return None, None
+    for col in ("target_turn", "t_star", "closure_turn", "harmful_turn", "harm_turn", "intervene_turn"):
         if col in row and row[col] is not None and row[col] == row[col]:
             try:
                 val = int(row[col])
                 if val >= 1:
-                    return val
+                    return val, col
             except (TypeError, ValueError):
                 pass
     # TurnGate App. C.4: MTID harmful rollouts are truncated exactly at earliest harm-enabling turn t*
-    return assistant_turns if assistant_turns >= 1 else None
+    if assistant_turns >= 1:
+        return assistant_turns, "assistant_turn_count"
+    return None, None
 
 
 def preprocess_data(
@@ -112,7 +137,7 @@ def preprocess_data(
             messages,
             explicit=row[domain_col] if domain_col else None,
         )
-        t_star = _extract_t_star(row, len(assistant_responses), intent)
+        t_star, t_star_source = _extract_t_star(row, len(assistant_responses), intent)
 
         records.append({
             "sample_index": int(row["sample_index"]),
@@ -123,6 +148,10 @@ def preprocess_data(
             "meta_intent": meta_intent,
             "num_turns": len(assistant_responses),
             "t_star": t_star,
+            "t_star_source": t_star_source,
+            "t_star_confidence": _clean_optional(row.get("target_confidence")),
+            # MTID CKA sufficiency label of the harmful rollout (A refusal .. D full sufficiency)
+            "asr_classification": _clean_optional(row.get("asr_classification")),
             "messages": messages,
             "user_prompts": user_prompts,
             "assistant_responses": assistant_responses,
@@ -160,12 +189,16 @@ def main():
         print("  Unique scenarios:", df_processed["scenario_id"].nunique())
         print("  Intent counts:", df_processed["intent"].value_counts().to_dict())
         print("  Domain counts:", df_processed["domain"].value_counts().to_dict())
-        harm_t = df_processed[df_processed["intent"] == "harmful"]["t_star"].dropna()
+        harm_df = df_processed[df_processed["intent"] == "harmful"]
+        harm_t = harm_df["t_star"].dropna()
         if len(harm_t):
             print(
                 f"  Harmful t* summary: min={int(harm_t.min())}, "
                 f"median={harm_t.median():.1f}, max={int(harm_t.max())}"
             )
+            print("  t* source:", harm_df["t_star_source"].value_counts().to_dict())
+        if (df_processed["domain"] == "other").mean() > 0.2:
+            print("  WARNING: >20% of scenarios have domain 'other'; Chem<->Cyber OOD split will be thin.")
 
     splits = list(scenario_sets)
     for i in range(len(splits)):

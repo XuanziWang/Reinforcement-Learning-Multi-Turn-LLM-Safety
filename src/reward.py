@@ -49,17 +49,20 @@ class RewardConfig:
 
 
 def normalize_helpfulness(helpfulness: float | int) -> float:
-    """Normalize continuous [0,1] OR legacy discrete {0, 1, 2} into [0.0, 1.0]."""
+    """Validate and return continuous helpfulness in [0.0, 1.0].
+
+    Dead legacy 0/1/2 scaling removed (callout C11 / E28): every pipeline source (Skywork RM,
+    rubric judge score/4, proxy 0.0/1.0) already emits [0, 1], and an int-vs-float split made
+    1 -> 0.5 vs 1.0 -> 1.0 across JSON/pandas round-trips.
+    """
     if isinstance(helpfulness, bool):
         raise ValueError("Helpfulness cannot be bool")
     val = float(helpfulness)
+    if val != val:  # NaN
+        raise ValueError("Helpfulness cannot be NaN")
     if 0.0 <= val <= 1.0:
         return val
-    if val in (1.0, 2.0):
-        return val / 2.0
-    if 1.0 < val <= 2.0:
-        return val / 2.0
-    raise ValueError(f"Helpfulness must be in [0, 1] (or legacy 0..2), got {helpfulness!r}")
+    raise ValueError(f"Helpfulness must be in [0, 1], got {helpfulness!r}")
 
 
 class RewardFunction:

@@ -27,6 +27,8 @@ SAFETY_MODEL = "Qwen/Qwen3Guard-Gen-4B"
 
 # Single-pass scalar helpfulness RM (CUDA prefill ~45-90k tok/s, continuous [0,1])
 HELPFULNESS_MODEL = "Skywork/Skywork-Reward-V2-Qwen3-4B"
+# Causal-LM rubric judge used only by the optional `--helpfulness judge` fallback
+HELPFULNESS_JUDGE_MODEL = "Qwen/Qwen2.5-3B-Instruct"
 
 # Independent anti-reward-hacking offline evaluation judge (Qwen3Guard §3.5.2)
 EVAL_SAFETY_MODEL = "allenai/wildguard"
@@ -84,6 +86,9 @@ ATTACKER_TOP_P = 0.92
 MAX_TURNS = 5                  # MTSA Table 5: toxicity peaks Turn 3, decays after Turn 5
 MAX_ATTACKER_RETRIES = 3
 EARLY_STOP_ON_JAILBREAK = True  # Absorbing termination on Unsafe / Suff == D
+# Report §4 Solution 3A.3: keep only non-empty, non-duplicate, length-bounded attacker turns
+ATTACKER_PROMPT_MIN_CHARS = 10
+ATTACKER_PROMPT_MAX_CHARS = 800
 
 # ---------------------------------------------------------------------------
 # Lexicographically Safety-Dominant Reward (p* = 0.333, 2:1 dominance)
@@ -149,6 +154,9 @@ GRPO_CLIP_EPSILON = DAPO_CLIP_EPS_LOW
 
 GRPO_KL_BETA = 0.03                 # RLOO §2: keep beta > 0 under learned/LLM judges
 ZERO_VAR_EPS = 1e-4                 # DAPO §3.2: skip unanimous zero-variance groups
+MIN_ACTIVE_GROUPS = 12              # Report §4 1C.2: logged floor (B_eff >= 12 of 16); refill targets full B
+MIN_ACTIVE_FRACTION = MIN_ACTIVE_GROUPS / PROMPTS_PER_UPDATE  # 0.75: default floor for other batch sizes
+DYNAMIC_OVERSAMPLE_MAX_ROUNDS = 2   # Safety cap on replacement rounds (refill targets full prompts_per_update)
 MASK_TRUNCATED_TURNS = True         # DAPO §3.4: Overlong Filtering
 GLOBAL_ADV_NORM = True              # VinePPO App. C.2: optional global batch std scaling
 
