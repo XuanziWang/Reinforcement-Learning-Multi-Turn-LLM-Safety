@@ -1,5 +1,10 @@
 # Reinforcement-Learning-Multi-Turn-LLM-Safety
 
+> **Branch `impl/dev-design-fixes`:** `src/` now implements the dev design (`docs/DEV_DESIGN.md`) with the review fixes
+> (`docs/DEV_DESIGN_REVIEW.md`). See `docs/IMPLEMENTATION.md` for the module map, the fix-to-code table and the
+> runbook. Start with `python -m pytest -q tests` and `python -m src.train_grpo --help`. Sections 4–10 below describe
+> the earlier prototype (its code structure and commands have been replaced on this branch).
+
 ## 1. Project Overview
 
 This project investigates how different credit assignment strategies affect reinforcement learning for multi-turn LLM safety.

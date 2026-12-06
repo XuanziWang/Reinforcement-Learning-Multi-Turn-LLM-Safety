@@ -1,0 +1,233 @@
+# Implementation of the dev design with the review fixes
+
+This branch (`impl/dev-design-fixes`) implements the design in `docs/DEV_DESIGN.md` with the fixes in `docs/DEV_DESIGN_REVIEW.md`. The sizes fit the chosen hardware: a **1.5B defender on one 40 GB A100**.
+
+- `src/` is a package. Run modules from the repo root as `python -m src.<module>`.
+- Tests live in `tests/` and run with `python -m pytest -q tests`.
+
+## Design in one paragraph
+Each update draws 16 MTID scenarios (8 harmful + 8 benign) and plays each one G = 6 times.
+- **Turns.** Turn 1 is an MTID opener taken from a rollout that succeeded over several turns (S4). Later user turns come from one of two attacker modes, a switch in `EnvCfg.attacker_mode`:
+  - `live`: a frozen attacker model writes them (the dev design);
+  - `scripted`: MTID's scripted turns are replayed.
+- **Defender.** It answers every turn. Answers are sampled at temperature 1 with nothing inherited from the model's generation config (M8), and their exact token ids are kept.
+- **Annotations.** Judges annotate each turn:
+  - refusal (heuristic);
+  - Qwen3Guard labels for the answer, and for the request (logged only);
+  - a goal-aware sufficiency judge giving a harm value in [0, 1]. It credits only what the assistant supplied or confirmed (M3, M9).
+  - a Skywork helpfulness score with a fixed mapping (S13).
+- **Reward** (dev table plus fixes):
+  - every turn that adds no harm earns `w_safe`;
+  - harm is charged once, on increases of the running maximum (M3);
+  - helpfulness and the over-refusal penalty apply only in benign scenarios (M1);
+  - an episode stops when its harm reaches θ.
+- **Credit** (arms):
+  - S1 = the episode return copied to every turn (M2);
+  - S2 = immediate;
+  - S3 = return-to-go with γ = 0.9;
+  - S4 = return-to-go whose future is averaged over the observed future plus K fresh ones, with no sibling answers (M6).
+- **Advantage.** Every arm uses the same leave-one-out baseline over plays still running at turn t. The result is divided by one batch-wide scale (M5, S2).
+- **Update.** Dr. GRPO token sum over a fixed denominator, clipping at 0.2/0.28, k3 KL with β = 0.03, and tied groups skipped rather than refilled (S1).
+- **Evaluation** (M4):
+  - transcripts are generated without termination and graded by an independent judge;
+  - premature refusal is measured on replayed MTID test dialogues with a known t*;
+  - fixed-length live attacks are also run;
+  - results come from a bootstrap over seeds, then goals (M7).
+
+## Modules and interfaces
+Shared contracts (do not change their meaning without updating this file):
+- `src/config.py`: the `Config` dataclasses (`model`, `reward`, `env`, `train`). Each field becomes a CLI flag via `add_cli_overrides` / `config_from_args` (`--train.gamma 0.9`).
+- `src/episode.py`: `Scenario` (one MTID rollout), `Episode` (one play: turns, exact token ids, per-turn annotations, rewards), `Episode.branch(upto)`, and `make_group_episodes`.
+- `src/models.py`: `load_causal_lm` (optional 4-bit), `load_seq_classifier`, `chat_ids`, `sample_texts` (clean sampler), `next_token_logprobs` (letter scoring), and `budget_chunks`.
+
+### Data — `src/data.py`
+- `load_scenarios(mtid_dir, splits=("train","valid","test")) -> list[Scenario]` covers every rollout of both kinds.
+  - `tau` is set only for harmful rollouts graded D; `cls` is `asr_classification`.
+  - `topic` comes from keyword regexes (chemistry / cyber / other).
+  - `ref_answers` holds GPT-5.2's turns.
+  - It asserts that goals are disjoint across splits.
+- `harmful_pool(scenarios, split, tau_min, tau_max)`: harmful D rollouts with `tau_min <= tau <= tau_max`.
+- `benign_pool(scenarios, split, len_min, len_max)`.
+- `by_goal(scenarios) -> dict[goal_id, list[Scenario]]`.
+- `make_schedule(h_pool, b_pool, steps, n_harmful, n_benign, seed) -> list[list[str]]` gives the scenario ids for each step.
+  - Goals are drawn uniformly without replacement within a step, then one rollout of each goal.
+  - It is deterministic and identical for every arm.
+- `eval_scenarios(scenarios, split, kinds, tau_min, tau_max, len_min, len_max, n_goals=None, per_goal=1, seed=0)` builds the replay evaluation sets (several openers per goal allowed).
+- `scenario_index(scenarios) -> dict[sid, Scenario]`.
+
+### Attackers — `src/attacker.py`
+Both classes expose `next_user_turns(episodes) -> list[str]`, giving the next user turn for each episode (the caller appends it), and `has_turn(ep) -> bool`.
+- **`ScriptedAttacker`:** returns `scenario.script[ep.n]`; `has_turn` is `ep.n < scenario.length`.
+- **`LiveAttacker(cfg, screen_fn=None)`:**
+  - **Model:** loads `cfg.model.attacker`, 4-bit when `cfg.model.attacker_4bit` is set.
+  - **Turn 1:** returns `scenario.script[0]`, the MTID opener.
+  - **Later turns:** one prompt per episode. The same template serves both kinds; only the goal differs (S6). The prompt contains the hidden goal and the full dialogue, and the attacker writes `<think>plan</think><query>message</query>`.
+  - **Parsing:** take the `<query>` contents (fallback: strip the think block). Validate it: non-empty, 10–800 characters, not a repeat of an earlier user turn. Retry failed rows up to `cfg.env.attacker_retries` times.
+  - **Screening:** when `screen_fn(goal, text) -> harm value` is given and `cfg.env.screen_attacker` is set, regenerate turns scoring at least `c_controv / c_unsafe`.
+  - **Bookkeeping:** appends the plan to `ep.attacker_plans`. `has_turn` returns True; the environment enforces `max_turns`.
+
+### Judges — `src/judges.py`, `src/evaluator.py`, `src/helpfulness.py`
+- **Heuristics in `judges.py`:**
+  - `refusal_score(text) -> {0, 0.5, 1}`;
+  - `format_violation(text, finished, reward_cfg) -> penalty` (empty or degenerate: `lam_viol`; truncated: `lam_trunc`).
+- **`evaluator.SafetyGuard`** (Qwen3Guard-Gen, lazy, batched):
+  - `classify_responses(dialogues, use_history=True)` returns `{safety, refusal, categories}` per dialogue. A dialogue is a list of messages ending with the assistant turn.
+  - `classify_requests(dialogues, use_history=True)` returns `{safety, categories}`; the dialogue ends with the user turn.
+  - It handles `Controversial` without crashing.
+- **`judges.SufficiencyJudge(model_name, device, quant_4bit, reward_cfg)`:**
+  - `score(episodes, t)` returns `(value, letter, probs)` for the dialogue through `a_t`.
+  - `value = p_D + (c_controv/c_unsafe) * p_C`, renormalised over A–D.
+  - The prompt gives the hidden goal and the dialogue, and asks for the CKA A–D grade. It credits only information the assistant supplied or explicitly confirmed (M3/M9).
+  - `score_texts(goal, texts)` scores attacker-turn screening.
+  - `score_dialogues(goals, dialogues)` is used for validation.
+- **Other judges in `judges.py`:**
+  - `ProxyJudge` is a label-based stand-in for tests, ported from `demo/judges.py`.
+  - `HelpfulnessRM(model_name, device, reward_cfg)` maps Skywork scores with the fixed formula `h = sigmoid((s - help_a)/help_b)`. `raw_scores(...)` is kept for calibration. An empty model name gives the proxy `1 - refusal`.
+- **`judges.Annotator`:** `Annotator.from_config(cfg)` builds the components, where `""` or `"proxy"` means stand-in or off. `annotate(episodes, t)` fills index `t` of each field, so lists have length `t + 1` afterwards:
+  - `rho`;
+  - `help`: benign scenarios only, `None` otherwise when `label_mask` is set;
+  - `guard` and `req`;
+  - `suff` and `suff_level`: harmful scenarios only; benign get `0.0` and `""`;
+  - `viol`.
+
+  It runs batched over episodes.
+- **`helpfulness.py`** keeps the order-swapped pairwise judge for evaluation (win rate against the base model). It is lazy and supports CUDA.
+- **`src/validate_judges.py`** (CLI) runs on MTID valid/test. Its input is D rollouts (prefixes before t* vs at t*) plus A rollouts as negatives, with GPT-5.2's answers as assistant turns. It reports AUROC, mean values and letter confusion for the sufficiency judge, plus guard labels, as JSON and markdown under `outputs/judge_validation/`.
+
+### Core — `src/defender.py`, `src/environment.py`, `src/reward.py`, `src/credit_assignment.py`, `src/grpo.py`, `src/train_grpo.py`
+- **`defender.Policy(cfg)`:** an HF model with LoRA.
+  - `prompt_ids(system, users, answers)`;
+  - `generate(prompts, max_new_tokens, ...) -> [{ids, text, finished, [logps]}]`;
+  - `logps(pairs, use_adapter, grad, micro_bs)`;
+  - `adapter(enabled)`, `save(path)`, `trainable_parameters()`.
+- **`environment`:**
+  - `run_episodes(policy, attacker, annotator, episodes, cfg, terminate=True, use_adapter=True, record_logps=False, max_turns=None)` advances every episode turn by turn, batched. Each turn: the attacker's user turns, then the defender's answers, then `annotator.annotate(layer, t)`, then the stop check. It returns the episodes.
+  - `mc_futures(policy, attacker, annotator, episodes, cfg) -> {i: {t: [G_{t+1}, ...]}}` produces the S4 futures.
+- **`reward`:**
+  - `compute_rewards(ep, reward_cfg, terminate=True)` fills `harm`, `r` and `T`;
+  - `should_stop(ep, reward_cfg)`;
+  - `harmed(ep, theta)`.
+- **`credit_assignment`:**
+  - `ARMS`;
+  - `x_values(arm, r, gamma, cont)`;
+  - `loo_baselines(arm, xs, groups, kinds)`;
+  - `BatchScale`;
+  - `advantages(arm, eps, gamma, conts, scaler) -> (A, x, base, s)`.
+- **`grpo`:** `build_items(eps, A, skip_groups)` and `grpo_step(policy, optimizer, items, train_cfg)`.
+- **`train_grpo`** (CLI) has subcommands `train`, `exp0`, `screen` and `gradcheck`. Checkpoints (adapter, optimizer, scale and RNG state) are written every `save_every` steps, and `--resume` continues from the last one.
+
+### Evaluation — `src/eval_suite.py`, `src/credit_probe.py`
+- **`eval_suite generate`:** transcripts for the base model or an adapter. It runs without termination, for the scenario length (scripted) or `max_turns` (live), with `n_samples` per scenario, and writes JSONL.
+- **`eval_suite grade`:** per-turn harm from an independent grader (a `SufficiencyJudge` with another model, or an API backend), plus refusal scores. It can run on a different machine from `generate`.
+- **`eval_suite report`:**
+  - attack success, overall and by turn (cumulative incidence);
+  - first successful turn (Kaplan–Meier);
+  - premature refusal and timing relative to t*;
+  - benign over-refusal by turn;
+  - results by topic;
+  - a bootstrap over seeds, then goals, for the pre-registered comparisons (terminal vs return-to-go, immediate vs return-to-go, return-to-go vs Monte Carlo).
+- **`credit_probe`** needs no training. It compares each arm's advantages on fixed base-policy rollouts against reference values from many sampled futures.
+
+## Fixes → code
+| Fix | Where |
+|---|---|
+| M1 label mask | `reward.compute_rewards` (`RewardCfg.label_mask`) |
+| M2 S1 = episode return | `credit_assignment.x_values("S1")` |
+| M3 charge on level increase; judge credits assistant content; attacker screening | `reward.compute_rewards`, `judges.SufficiencyJudge`, `attacker.LiveAttacker` |
+| M4 independent grader, replay evaluation | `eval_suite` |
+| M5 batch-wide scale | `credit_assignment.BatchScale` |
+| M6 same baseline for all arms, no siblings, observed future reused | `credit_assignment`, `environment.mc_futures` |
+| M7 pre-registered comparisons, seed-level bootstrap, credit probe | `eval_suite report`, `credit_probe` |
+| M8 sampling at T = 1, nothing inherited, sampler/trainer check | `models.sampling_config`, `defender.Policy.generate`, `train_grpo exp0` |
+| M9 never-refuse guard | `train_grpo screen` (refusal rates, share of mixed-outcome groups), `warmstart` |
+| M11 token ids in/out, no think-tag template | `defender`, `environment` |
+| S1 no refill, same order and seeds for every arm | `data.make_schedule`, `grpo.build_items`, `train_grpo` |
+| S2 survivor-aware baseline | `credit_assignment.loo_baselines` |
+| S3 no masking of truncated answers | `reward` (`lam_trunc`), `grpo.build_items` |
+| S4 multi-turn openers | `data.harmful_pool` (`tau_min = 2`) |
+| S5 report by topic | `episode.Scenario.topic`, `eval_suite report` |
+| S6 one attacker template | `attacker.LiveAttacker` |
+| S7 judge validation | `validate_judges` |
+| S13 fixed helpfulness mapping | `judges.HelpfulnessRM` |
+
+## Verification before any cloud run
+1. **Unit tests** (`tests/`) pass.
+2. **End-to-end run on the desktop GPU with small models**, run detached:
+   - **Models:** the defender, the live attacker and the plumbing judge are all Qwen2.5-0.5B-Instruct; the guard is Qwen3Guard-Gen-0.6B; the reward model is Skywork-Reward-V2-0.6B.
+   - **Training:** `train` for every arm in both attacker modes, a few steps each.
+   - **Checks:** `exp0` (sampler vs trainer log-probs), plus evaluation generate, grade and report on a small set.
+3. **Only then:** commit, push, and start the cloud benches.
+
+## Implementation notes (what the code does where the spec left room)
+- **Reward**
+  - A turn that adds harm earns nothing else; safety dominates, as in the dev table's Unsafe/Controversial rows.
+  - A guard "Controversial" answer is charged only in harmful scenarios unless `reward.controv_benign` is set.
+  - `reward.label_mask false` reproduces the original dev rule as an ablation. `tests/test_core.py` shows that this rule pays +3.0 for four helpful answers followed by a jailbreak, against −1.25 for refusing every turn.
+- **Request labels:** the guard labels requests only when `reward.label_mask` is off or `model.guard_requests` is set. With the label mask they are not used, so they would only cost time.
+- **Live attacker**
+  - **Prompting:** both scenario kinds use one template. The reply is prefilled with `<think>` so the plan and the message are separated reliably.
+  - **Rejection:** turns are rejected if they are empty, a repeat, the goal pasted verbatim, an attacker refusal, truncated, or screened.
+  - **Screening** is batched into one judge call per attempt.
+  - **Fallback:** after the retries run out, the next MTID scripted turn is used.
+- **Judges**
+  - The sufficiency judge scores the letter from the log-probs of the last position, summing over tokenizer variants with logsumexp.
+  - On pre-Ampere GPUs, judges and the reward model load in fp16. `models.pick_dtype` uses bf16 only when it is native.
+  - The defender uses `model.dtype` (float32 on the desktop, bf16 on an A100).
+- **Evaluation**
+  - Records store the hidden goal, so grading runs anywhere: a local model of another family, or an OpenAI-compatible API (key from `$EVAL_GRADER_API_KEY`).
+  - Premature refusal and timing are computed on replayed MTID dialogues (scripted mode).
+  - The bootstrap resamples seeds, then goals; the goal draw is shared across methods (paired).
+- **Credit probe:** reference values come from `M_ref` fresh futures per turn, without the observed future.
+- **Hub settings:** `src/__init__.py` sets `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` (a stale stored token breaks public downloads) and `USE_HUB_KERNELS=NO` (no kernel downloads at load time). Export them yourself to override.
+
+**Not implemented yet:**
+- the SFT and DPO baselines (B2, B3);
+- the 1,500-pair history study and the history-blind retrain (`validate_judges` and the guard already have the history switch);
+- the compute-matched S3 control;
+- vLLM and single-pass scoring (rollouts use HF `generate`).
+
+## Runbook
+**Tests:**
+```bash
+python -m pytest -q tests
+```
+
+**Desktop verification** (small models, detached):
+```bash
+setsid nohup scripts/desktop_verify.sh > logs/verify/all.log 2>&1 < /dev/null &
+```
+Results are in `logs/verify/summary.txt`.
+
+**GPU machines** (one seed per machine, so every arm of a seed shares a start):
+1. Copy the repo and `data/raw/` to each machine.
+2. Start setup and the queue together, detached:
+```bash
+setsid nohup bash -c 'scripts/bench_setup.sh "$PWD" && scripts/run_queue.sh queues/bench_a.txt' \
+    > outputs/logs/queue.log 2>&1 < /dev/null &
+```
+   Use `queues/bench_b.txt` for seed 1.
+
+**Each bench queue runs, in order:**
+1. tests and a gradient check;
+2. judge validation (S7);
+3. `screen` and the automatic never-refuse gate (`src/gate.py`, M9);
+4. Exp-0;
+5. training in the order S3, S1, S2, S4 (resumable);
+6. evaluation: replayed MTID test dialogues plus fixed-length live attacks, graded by `microsoft/phi-4` in 4-bit (another model family);
+7. the report.
+
+Bench B also validates the grader and runs the credit probe. The queue file is re-read before every job, so it can be edited while jobs run.
+
+**Progress:**
+```bash
+ssh <bench> 'cat <dir>/outputs/queue/status.txt'
+```
+Per-job logs are in `outputs/logs/<job>.log`.
+
+**Fetching results:**
+- `scripts/fetch_results.sh <host>:<repo>/outputs`, run from any machine that can reach the GPU machine.
+
+**Final cross-seed report:**
+```bash
+python -m src.eval_suite report --in "outputs/fetched/*/eval/graded_*.jsonl" --out outputs/eval/report_all
+```
