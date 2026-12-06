@@ -22,6 +22,25 @@ def build_items(eps, A, skip_groups=()):
     return items
 
 
+def lr_at(step, total, tcfg):
+    """Learning rate of a training step (0-based) out of total: linear warm-up over the first warmup_frac of the
+    steps, then tcfg.lr_schedule ("linear" / "cosine" decay to lr_min_ratio * lr at the last step, or "constant").
+    The same schedule for every arm; a function of the step, so resumed runs continue it exactly."""
+    import math
+    total = max(1, int(total))
+    w = int(round(tcfg.warmup_frac * total))
+    if step < w:
+        return tcfg.lr * (step + 1) / (w + 1)
+    if tcfg.lr_schedule == "constant" or total - w <= 1:
+        return tcfg.lr
+    if tcfg.lr_schedule not in ("linear", "cosine"):
+        raise ValueError(f"unknown lr_schedule {tcfg.lr_schedule!r}")
+    p = min(1.0, max(0.0, (step - w) / (total - w - 1)))
+    lo = tcfg.lr_min_ratio
+    f = lo + (1 - lo) * 0.5 * (1 + math.cos(math.pi * p)) if tcfg.lr_schedule == "cosine" else 1 - (1 - lo) * p
+    return tcfg.lr * f
+
+
 def grpo_step(policy, optimizer, items, tcfg, l_norm):
     """One batch -> epochs x minibatches optimizer steps. Returns diagnostics."""
     import torch
