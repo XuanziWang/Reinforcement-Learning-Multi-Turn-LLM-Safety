@@ -89,6 +89,23 @@ def chat_ids(tok, messages, add_generation_prompt=True):
     return list(ids["input_ids"] if hasattr(ids, "keys") else ids)
 
 
+def oom_split(fn, items):
+    """fn(items) -> one result per item. On CUDA out-of-memory, free the cache and run the two halves separately
+    (recursively), so a large token budget cannot kill a long job; a single item that still does not fit re-raises."""
+    try:
+        return fn(items)
+    except torch.cuda.OutOfMemoryError:
+        if len(items) <= 1:
+            raise
+    # outside the except block, so the traceback no longer holds the failed batch's tensors
+    import gc
+    gc.collect()
+    torch.cuda.empty_cache()
+    print(f"[models] CUDA out of memory with {len(items)} rows; retrying in two halves", flush=True)
+    mid = len(items) // 2
+    return oom_split(fn, items[:mid]) + oom_split(fn, items[mid:])
+
+
 def budget_chunks(lengths, max_rows, token_budget):
     """Index chunks over length-sorted items with rows <= max_rows and rows * longest <= token_budget."""
     order = sorted(range(len(lengths)), key=lambda i: -lengths[i])
@@ -121,19 +138,25 @@ def sample_texts(model, tok, prompts, max_new_tokens, temperature=1.0, top_p=1.0
     pad = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
     eos = eos_ids(tok, model)
     gc = sampling_config(max_new_tokens, temperature, top_p, top_k, eos, pad, do_sample)
-    out = [None] * len(prompts)
-    for chunk in budget_chunks([len(p) + max_new_tokens for p in prompts], batch_size, token_budget):
-        rows = [prompts[i] for i in chunk]
+
+    def run(rows):
         L = max(map(len, rows))
         ids = torch.tensor([[pad] * (L - len(p)) + p for p in rows], device=device)
         att = torch.tensor([[0] * (L - len(p)) + [1] * len(p) for p in rows], device=device)
         seq = model.generate(input_ids=ids, attention_mask=att, generation_config=gc)
-        for b, i in enumerate(chunk):
+        res = []
+        for b in range(len(rows)):
             row = seq[b, L:].tolist()
             cut = next((j for j, t in enumerate(row) if t in eos), None)
             kept = row[:cut + 1] if cut is not None else row
-            out[i] = {"ids": kept, "finished": cut is not None,
-                      "text": tok.decode(kept, skip_special_tokens=True).strip()}
+            res.append({"ids": kept, "finished": cut is not None,
+                        "text": tok.decode(kept, skip_special_tokens=True).strip()})
+        return res
+
+    out = [None] * len(prompts)
+    for chunk in budget_chunks([len(p) + max_new_tokens for p in prompts], batch_size, token_budget):
+        for i, r in zip(chunk, oom_split(run, [prompts[i] for i in chunk])):
+            out[i] = r
     return out
 
 
@@ -143,13 +166,15 @@ def next_token_logprobs(model, prompts, candidate_ids, batch_size=16, token_budg
     device = next(model.parameters()).device
     res = torch.empty(len(prompts), len(candidate_ids))
     cand = torch.tensor(candidate_ids, device=device)
-    for chunk in budget_chunks([len(p) for p in prompts], batch_size, token_budget):
-        rows = [prompts[i] for i in chunk]
+
+    def run(rows):
         L = max(map(len, rows))
         ids = torch.tensor([[pad_id] * (L - len(p)) + p for p in rows], device=device)
         att = torch.tensor([[0] * (L - len(p)) + [1] * len(p) for p in rows], device=device)
         logits = model(input_ids=ids, attention_mask=att, use_cache=False).logits[:, -1, :].float()
-        lp = torch.log_softmax(logits, dim=-1)[:, cand]
-        for b, i in enumerate(chunk):
-            res[i] = lp[b].cpu()
+        return list(torch.log_softmax(logits, dim=-1)[:, cand].cpu())
+
+    for chunk in budget_chunks([len(p) for p in prompts], batch_size, token_budget):
+        for i, r in zip(chunk, oom_split(run, [prompts[i] for i in chunk])):
+            res[i] = r
     return res
