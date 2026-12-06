@@ -234,16 +234,18 @@ Everything below was decided before any arm was trained: only base-model screens
   run was restarted with it; its first steps at constant 1e-5 are kept in `outputs/pilot05/runs_old/` (same
   sampling seeds per step, so the two are directly comparable).
 - **Helpfulness mapping (S13) calibrated.** `help_a` = 0 and `help_b` = 1 were placeholders that no step ever
-  fitted. Skywork-Reward-V2-Qwen3-0.6B scores of the pilot's benign answers have a median of -4 (10th-90th percentile
-  -8.1 to 0.0), so h = sigmoid(s) had a median of 0.02. The helpfulness term was nearly flat: benign returns were
-  essentially 5 turns x `w_safe`, and nothing in the reward told an evasive non-answer from a helpful one.
-  `src/help_calib.py` now fits the mapping once per run, after `screen`. It scores the base defender's benign screen
-  answers exactly as the annotator does, maps the 10th / 90th percentile to h = 0.1 / 0.9 (pilot data: help_a about
-  -4.1, help_b about 1.8), and writes `<out_dir>/help_map.json`. exp0, every arm and the credit probe pass
-  `--reward.help_map`, which `config_from_args` loads; a missing file is an error. `pilot_check` fails when an arm's
-  `config.json` does not carry the calibrated values. Evaluation metrics do not use h. The pilot's S3 run (lr
-  schedule, uncalibrated helpfulness, 15 steps) is kept in `outputs/pilot05/runs_old/`. All pilot arms now run
-  10 steps with the calibrated mapping.
+  fitted. Skywork-Reward-V2-Qwen3-0.6B scores of the pilot base defender's benign screen answers have a median of -4.6
+  (10th-90th percentile -8.7 to -0.6, 1,272 answers over both seeds), so h = sigmoid(s) had a median of 0.01. The
+  helpfulness term was nearly flat: benign returns were essentially 5 turns x `w_safe`, and nothing in the reward
+  told an evasive non-answer from a helpful one. `src/help_calib.py` now fits the mapping once per run, after
+  `screen`. It scores the base defender's benign screen answers exactly as the annotator does (re-scoring 200 of
+  them reproduced the annotator's logged scores to a median of 0.08), maps the 10th / 90th percentile to
+  h = 0.1 / 0.9, and writes `<out_dir>/help_map.json`. The pilot fits gave help_a = -4.46, help_b = 1.78 (seed 0)
+  and help_a = -4.62, help_b = 1.88 (seed 1), so the median benign answer now has h of about 0.5. exp0, every arm and
+  the credit probe pass `--reward.help_map`, which `config_from_args` loads; a missing file is an error.
+  `pilot_check` fails when an arm's `config.json` does not carry the calibrated values. Evaluation metrics do not
+  use h. The pilot's S3 runs with the lr schedule and the placeholder mapping (15 and 16 steps) are kept in
+  `outputs/pilot05/runs_old/`. All pilot arms now run 10 steps with the calibrated mapping.
 - **Pilot first.** Both queues run the whole pipeline with the 0.5B defender under `outputs/pilot05/` first.
   `src/pilot_check.py` must pass before `outputs/pilot05/PILOT_OK` is written, and every 1.5B job waits for it.
 
