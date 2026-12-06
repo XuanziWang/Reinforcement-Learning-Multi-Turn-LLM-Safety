@@ -49,3 +49,7 @@ events.out.tfevents.*
 # Temporary files
 *.tmp
 *.log
+
+# Slurm job logs
+smoke-*.out
+slurm-*.out
