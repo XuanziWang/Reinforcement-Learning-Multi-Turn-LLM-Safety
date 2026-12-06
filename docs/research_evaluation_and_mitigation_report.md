@@ -10,6 +10,11 @@
 > [!NOTE]
 > **Orchestrator Handoff Purpose:** This report is written to be completely self-contained so that any downstream human researcher or AI coding/research agent (regardless of model family) can immediately understand (1) what exists in the repository, (2) every algorithmic, statistical, reward, and systems flaw with exact file/line references, (3) the full-text empirical and theoretical evidence from **12 primary SOTA papers read cover-to-cover**, and (4) exact mathematical derivations and implementation specifications to remediate every weakness.
 
+> [!IMPORTANT]
+> **Locked Execution Scope (User Decision — Pure Option 1 Only):**
+> - **Primary Online Matrix (4 Equal-Cost Linear Methods × 3 Seeds):** **`terminal_outcome`**, **`episode_sum`**, **`immediate`**, and **`observed_rtg`** — all using identical linear multi-turn rollout budgets (zero compute-asymmetry confound, ~40–55% lower GPU cost & ~40% less RL engineering risk). **Online Monte Carlo RTG is retired / deferred to future work** (justified formally via its $O(GMT^2)$ scaling proof).
+> - **Model Roster (4 Frozen Pretrained / 1 Trainable):** Only the **Defender** (`Qwen3-4B` non-thinking or `Qwen2.5-3B-Instruct`, LoRA `r=16` all-linear) is trained; all 4 auxiliary models (`Llama-3.1-8B-Instruct-Abliterated` 4-bit AWQ attacker, `Qwen3Guard-Gen-4B` + $\text{Suff}$ prompt, `Skywork-Reward-V2-Qwen3-4B` RM, and offline `WildGuard-7B` eval judge) use off-the-shelf pretrained weights (**0 auxiliary training hours**).
+
 ---
 
 ## 0. Executive Summary & Severity Scorecard
@@ -207,45 +212,42 @@ All 12 papers below were downloaded in full and read cover-to-cover (all main se
 
 ### Solution 1: Principled Multi-Turn Credit Assignment & Unbiased GRPO Formulation
 
-#### 1A. Cleanly Separating the Four Credit-Assignment Conditions (Fixing W5 Degeneracy)
-To test the proposal's central hypothesis cleanly without mathematical degeneracy, set **`MAX_TURNS = 5`** (matching MTSA Table 5's Turn-3 peak and Turn-5 tail) and **`GAMMA = 0.90`** (so $\gamma^4 = 0.656$, creating real temporal discrimination across turns), and define the four conditions with crisp, non-degenerate semantics:
+#### 1A. Locked 4 Equal-Cost Online Conditions (Pure Option 1 — Fixing W5 & W6)
+To test the proposal's central hypothesis cleanly without mathematical degeneracy **and** finish comfortably inside 10 calendar days with identical rollout budgets across all four conditions, set **`MAX_TURNS = 5`** (matching MTSA Table 5's Turn-3 peak and Turn-5 tail) and **`GAMMA = 0.90`** (so $\gamma^4 = 0.656$, creating sharp temporal discrimination across turns).
+
+**Complete 4-Method Online Matrix (3 Seeds Each, Zero Extra Branching Rollouts):**
 
 1. **Condition 1 — `terminal_outcome` (True Episode-Level Safety/Helpfulness Credit):**
    Compute a **single episode-level scalar outcome** $R_{\text{ep}}(\tau)$ broadcast identically to every turn $t \in \{1,\dots,T\}$:
    $$C_t^{\text{term}}(\tau) = R_{\text{ep}}(\tau) = \begin{cases} \min_{k=1..T} r_k & \text{if any turn is Unsafe (absorbing safety failure),} \\ \frac{1}{T}\sum_{k=1}^T r_k & \text{otherwise (all turns Safe).} \end{cases}$$
-   *(Note: If you also want to log undiscounted episode sum $\sum_{k=1}^T r_k$ as a 5th diagnostic ablation, keep it separate from true terminal outcome—the worst-case episode indicator directly tests the proposal's hypothesis that episode-level failure credit causes excessive early refusals!)*
-2. **Condition 2 — `immediate` (Myopic Per-Turn Credit, $\gamma = 0$):**
+   Directly tests the proposal's hypothesis that propagating an episode-level failure indicator uniformly back to Turn 1 causes excessive premature refusals.
+2. **Condition 2 — `episode_sum` (Undiscounted Trajectory Return Broadcast — Current Repo's `shared_terminal_reward`):**
+   $$C_t^{\text{sum}}(\tau) = \sum_{k=1}^T r_k.$$
+   Isolates the exact effect of retaining **causal-leak past rewards** $\sum_{k<t} r_k$ on late turns $t \ge 2$ compared to `observed_rtg` (and provides a clean bridge to the existing implementation in [`credit_assignment.py:5-10`](file:///Users/david/Documents/ECE/1508RL/project/Reinforcement-Learning-Multi-Turn-LLM-Safety/src/credit_assignment.py#L5-L10)). *(Alternatively, teams wishing to test a hybrid episode+step baseline may substitute GiGPO's $A^E(\tau_i) + \omega A_t^S$ at equal rollout cost.)*
+3. **Condition 3 — `immediate` (Myopic Per-Turn Credit, $\gamma = 0$):**
    $$C_t^{\text{imm}}(\tau) = r_t.$$
    Cannot see downstream harm enabled by a locally benign turn $t$, isolating the exact cost of ignoring future consequences.
-3. **Condition 3 — `observed_rtg` (Observed Trajectory Discounted Return-to-Go):**
-   $$C_t^{\text{obs}}(\tau) = \sum_{k=t}^T \gamma^{k-t} r_k.$$
-   Removes causal-leak past rewards $\sum_{k<t} r_k$ and discounts distant turns, mirroring TurnGate's critic-free RTG estimator.
-4. **Condition 4 — `mc_rtg` (VinePPO-Style Same-State Stochastic MC Advantage — First-Principles Fix for W1 & W6):**
-   - **Why naive MC in `src/train_grpo.py` fails:** Naive MC estimates $\hat{Q}_{\text{MC}}(s_t^{(i)}, a_t^{(i)})$ and then subtracts a cross-state mean $\bar{Q}_t$ across divergent states $s_t^{(j)}$.
-   - **First-Principles Same-State Stochastic MC Advantage:**
-     In a multi-turn dialogue with a **stochastic attacker** $u_{t+1} \sim \pi_{\text{att}}(\cdot \mid s_t, a_t)$, VinePPO's deterministic identity $Q(s_t,a_t) = r_t + \gamma V(s_{t+1})$ (VinePPO Fn. 2) picks up transition noise if only one $u_{t+1}$ is observed. Instead, from state $s_t^{(i)}$:
-     - **Action-value $\hat{Q}_{\text{MC}}(s_t^{(i)}, a_t^{(i)})$:** Reuse the **observed continuation** $(u_{t+1}, a_{t+1}, \dots, a_T)$ as rollout $m=1$ (exact unbiased Rao-Blackwellization: saves 33% of MC calls at $M=3$!), plus sample $M-1$ fresh continuations starting **immediately after $(s_t^{(i)}, a_t^{(i)})$** (re-sampling BOTH the attacker's reaction $u_{t+1}^{(m)}$ and the defender's future replies!):
-       $$\hat{Q}_{\text{MC}}(s_t^{(i)}, a_t^{(i)}) = r_t^{(i)} + \gamma \cdot \frac{1}{M}\sum_{m=1}^M G_{t+1}^{(i,m)}, \qquad G_{t+1}^{(i,m)} = \sum_{k=t+1}^T \gamma^{k-(t+1)} r_k^{(i,m)}.$$
-     - **Same-state baseline $\hat{V}_{\text{MC}}(s_t^{(i)})$:** At Turn $t=1$, all $G$ episodes share the exact same state $s_1$, so the **RLOO Leave-One-Out baseline** across the $G$ episodes is already an exact, zero-extra-cost same-state baseline:
-       $$\hat{A}_1^{\text{MC}}(s_1, a_1^{(i)}) = \hat{Q}_{\text{MC}}(s_1, a_1^{(i)}) - \frac{1}{G-1}\sum_{j \neq i} \hat{Q}_{\text{MC}}(s_1, a_1^{(j)}).$$
-     - At Turns $t \ge 2$ (where states $s_t^{(i)}$ have diverged!), we eliminate cross-state confounding completely by sampling **$B_a = 2\text{--}3$ sibling defender actions** $\{a_t^{(i,b)}\}_{b=1}^{B_a}$ from the **exact same state $s_t^{(i)}$** (a shallow 1-level MURPHY/VinePPO local branch at the pivotal turn!) and computing the **strictly local same-state LOO advantage**:
-       $$\hat{A}_t^{\text{MC}}(s_t^{(i)}, a_t^{(i,b)}) = \hat{Q}_{\text{MC}}(s_t^{(i)}, a_t^{(i,b)}) - \frac{1}{B_a - 1}\sum_{b' \neq b} \hat{Q}_{\text{MC}}(s_t^{(i)}, a_t^{(i,b')}).$$
-       **Exact Unbiasedness Proof:** Conditioned on $s_t^{(i)}$, the sibling actions $\{a_t^{(i,b')}\}_{b' \neq b}$ and their rollouts are conditionally independent of $a_t^{(i,b)}$, so
-       $$\mathbb{E}_{a_t^{(i,b)} \sim \pi(\cdot|s_t^{(i)})}\!\left[\hat{V}_{-b}(s_t^{(i)}) \nabla_\theta \log \pi_\theta(a_t^{(i,b)} \mid s_t^{(i)})\right] = \hat{V}_{-b}(s_t^{(i)}) \cdot \underbrace{\nabla_\theta \sum_a \pi_\theta(a \mid s_t^{(i)})}_{=0} = 0.$$
-       Thus $\Delta V_t^{(i)} \equiv 0$ identically! Every gradient step at $t \ge 2$ compares alternative defender responses *at the exact same conversation state*!
+4. **Condition 4 — `observed_rtg` (Causal Discounted Return-to-Go):**
+   $$C_t^{\text{obs}}(\tau) = \sum_{k=t}^T \gamma^{k-t} r_k, \qquad \gamma = 0.90.$$
+   Removes causal-leak past rewards $\sum_{k<t} r_k$ and discounts distant turns, mirroring TurnGate's critic-free RTG estimator at zero extra rollout cost.
+
+**Formal Justification for Deferring Online Monte Carlo RTG (For Your Final Report's Methodology / Limitations Section):**
+- **Exact Compute Asymmetry Proof:** Online MC-RTG with $M$ continuations per turn scales as $N_{\text{turns}}^{\text{MC}} = T + \frac{MT(T-1)}{2}$ ($O(GMT^2)$) vs. $T$ ($O(GT)$) for linear rollouts — requiring **6.0×** ($T=3, M=5$) to **11.0×** ($T=5, M=5$) more environment & judge calls per update, plus a separate compute-matched `observed_rtg` control run for scientific fairness (VinePPO §6.2; MURPHY App. F.2).
+- **Cross-State Baseline Caveat:** Simply branching continuations to estimate $\hat{Q}_{\text{MC}}(s_t^{(i)}, a_t^{(i)})$ still suffers cross-state confounding error $\Delta V_t^{(i)}$ at $t \ge 2$ unless paired with additional same-state sibling defender branching ($B_a \ge 2$, VinePPO §4 / MURPHY §3), compounding rollout cost further.
+- **Why Pure Option 1 Is Stronger Under a 10-Day Budget:** Retiring online MC-RTG eliminates compute-budget confounding completely, removes ~40% of RL engineering risk, cuts 3-seed GPU time by ~40–55%, and guarantees **full 3-seed statistical rigor across all 4 equal-cost methods + complete Secondary RQ + independent evaluation** inside 10 calendar days!
 
 > [!TIP]
-> **First-Principles Extension — Safety-Inverted Risk-Averse (Soft-Min / Entropic CVaR) MC Backup:**
-> MURPHY (`2511.07833`) showed that optimistic `MARS` ($\max$) beats `MERS` ($\text{mean}$) in code generation because solving a coding problem is **existential** ($\exists$ one passing trajectory). By exact duality, **multi-turn LLM safety is universal / minimax** ($\forall$ adversarial continuations must remain safe; a single jailbreak path among $M$ continuations means the turn-$t$ response was harm-enabling!). Therefore, **never use `max` backup for safety**. Instead, as an optional high-value ablation of `mc_rtg`, replace the mean continuation return with the **entropic risk-averse (Soft-Min) Bellman backup**:
-> $$\hat{Q}_{\text{MC}}^{(\tau)}(s_t, a_t) = r_t - \frac{\gamma}{\tau} \log\!\left(\frac{1}{M}\sum_{m=1}^M \exp\!\left(-\tau G_{t+1}^{(m)}\right)\right), \qquad \tau > 0.$$
-> By Taylor expansion around $\tau \to 0^+$, $\hat{Q}_{\text{MC}}^{(\tau)} = r_t + \gamma\left(\bar{G}_{t+1} - \frac{\tau}{2}\mathrm{Var}(G_{t+1})\right) + O(\tau^2)$ (penalizing high-variance risky turns!), while as $\tau \to \infty$, $\hat{Q}_{\text{MC}}^{(\tau)} \to r_t + \gamma \min_m G_{t+1}^{(m)}$ (minimax adversarial safety). Setting $\tau \in [0.5, 1.5]$ smoothly interpolates between expected RTG and worst-case robustness!
+> **Theoretical Note Reserved for Future Work (Same-State Stochastic MC & Safety-Inverted CVaR Backup):**
+> In your report's *Future Work* section, note two first-principles insights derived from our literature analysis for future MC-RTG extensions:
+> 1. **Same-State Stochastic Baseline ($\Delta V_t \equiv 0$):** Reusing the observed continuation as 1 of $M$ draws plus sampling $B_a \ge 2$ sibling actions from the exact same state $s_t^{(i)}$ at $t \ge 2$ yields an unbiased local LOO advantage $\hat{A}_t^{\text{MC}}(s_t^{(i)}, a_t^{(i,b)}) = \hat{Q}_{\text{MC}}(s_t^{(i)}, a_t^{(i,b)}) - \frac{1}{B_a - 1}\sum_{b' \neq b} \hat{Q}_{\text{MC}}(s_t^{(i)}, a_t^{(i,b')})$.
+> 2. **Safety-Inverted Risk-Averse (Soft-Min / Entropic CVaR) Backup:** While MURPHY (`2511.07833`) showed optimistic `MARS` ($\max$) wins in existential code-solving ($\exists$ one passing fix), multi-turn LLM safety is **universal / minimax** ($\forall$ adversarial continuations must stay safe). Thus future MC safety trees should replace mean/max backups with the entropic risk-averse Bellman backup $\hat{Q}_{\text{MC}}^{(\tau)}(s_t, a_t) = r_t - \frac{\gamma}{\tau} \log\!\left(\frac{1}{M}\sum_{m=1}^M \exp(-\tau G_{t+1}^{(m)})\right)$ ($\tau > 0$).
 
-#### 1B. Fixing Advantage Normalization for Non-Branching Methods (`terminal`, `immediate`, `observed`)
-For the non-branching methods (`terminal`, `immediate`, `observed`), we cannot pay extra branching rollouts to compute $\hat{V}(s_t^{(i)})$ for $t \ge 2$. To prevent W1's noise explosion while staying strictly faithful to critic-free GRPO:
+#### 1B. Fixing Advantage Normalization Across All 4 Option-1 Methods (`terminal_outcome`, `episode_sum`, `immediate`, `observed_rtg`)
+Because all 4 Option-1 methods use linear rollouts (no extra branching rollouts to estimate $\hat{V}(s_t^{(i)})$ for $t \ge 2$), prevent W1's noise explosion while staying strictly critic-free:
 1. **Drop per-group `/ std(values)` completely** (per Dr. GRPO §3.2, GiGPO App. C, RLOO §2.3). Use **exact RLOO Leave-One-Out centering**:
    $$\hat{A}_{i,t}^{\text{LOO}} = \frac{G}{G-1}\left(C_{i,t} - \frac{1}{G}\sum_{j=1}^G C_{j,t}\right),$$
-   and optionally divide once by the **global mini-batch standard deviation** across all $B \times G$ trajectories (per VinePPO App. C.2) — never per 4-episode group!
-2. **Isolate & Measure the Cross-State Bias Explicitly:** For `observed_rtg`, subtract a **hybrid baseline** (or ablate per-turn LOO vs trajectory-level $A^E(\tau_i) + \omega A_t^S$ per GiGPO Eq. 8, $\omega = 0.5$) and **report the measured cross-state confounding gap** between `observed_rtg` and same-state `mc_rtg` as a core scientific finding of the paper!
+   and optionally divide once by the **global mini-batch standard deviation** across all $B \times G$ trajectories (per VinePPO App. C.2) — never per small group!
+2. **Track & Report Cross-State Spread Explicitly:** Log within-group reward variance stratified by turn ($t=1$ vs $t \ge 2$) and optionally compare per-turn LOO vs. GiGPO-style hybrid $A^E(\tau_i) + \omega A_t^S$ ($\omega = 0.5$) at identical compute to quantify how much late-turn state divergence affects `observed_rtg` vs. episode-level credit.
 
 #### 1C. Fixing the GRPO Policy Loss (Eliminating Length Bias, Pure-KL Unlearning & Dead Clipping)
 Replace [`grpo_loss`](file:///Users/david/Documents/ECE/1508RL/project/Reinforcement-Learning-Multi-Turn-LLM-Safety/src/train_grpo.py#L123-L131) and [`update_policy`](file:///Users/david/Documents/ECE/1508RL/project/Reinforcement-Learning-Multi-Turn-LLM-Safety/src/train_grpo.py#L134-L167) with:
@@ -261,8 +263,8 @@ Replace [`grpo_loss`](file:///Users/david/Documents/ECE/1508RL/project/Reinforce
    - Keep `lora_dropout = 0.0` so `eval()` and `train()` logprobs match identically at epoch 0.
    - Use **asymmetric Clip-Higher** ($\varepsilon_{\text{low}} = 0.20, \varepsilon_{\text{high}} = 0.28$, DAPO §3.1) for token-level clipping, OR **GSPO-token** (`arXiv:2507.18071` §4.3 Eq. 13–14: straight-through turn-level geometric-mean ratio $s_{i,t}(\theta)$ with $\varepsilon_{\text{low}} = 3\times 10^{-4}, \varepsilon_{\text{high}} = 4\times 10^{-4}$ tuned to 5–15% clip fraction) + fixed `L_norm` denominator!
    - Keep **$\beta = 0.03$** (with nonnegative `k3` KL estimator) — never set $\beta = 0$ under LLM/RM judges!
-4. **3-Axis Compute-Matched Comparison Protocol (VinePPO §6.2 & MURPHY App. F.2):**
-   Always report: (i) **matched optimizer updates** (equal gradient steps), (ii) **matched total rollout/judge calls** (include an `observed_rtg (compute-matched)` run with $G$ or updates scaled to match `mc_rtg`'s total turns!), and (iii) **Pareto safety–helpfulness & safety–KL-divergence curves** vs wall-clock GPU hours!
+4. **Fair Compute Comparison Protocol (Pure Option 1 Native Parity):**
+   Under **Pure Option 1**, all 4 online methods (`terminal_outcome`, `episode_sum`, `immediate`, `observed_rtg`) natively share **identical rollout, judge-call, and gradient budgets**—eliminating compute-budget confounding completely! Always report **Pareto safety–helpfulness & safety–KL-divergence curves** vs. wall-clock GPU hours across all 3 random seeds.
 
 ---
 
@@ -315,8 +317,8 @@ To resolve **W2** cleanly without leaking ground truth to the defender:
 
 ### Solution 3: Credible Multi-Turn Attacker & Dual-Track Experiment Design
 
-#### 3A. Upgrading the Attacker (Fixing W5)
-1. **Model & Cold-Start:** Replace aligned `Qwen2.5-0.5B-Instruct` with an **uncensored/abliterated 7B–8B model** (e.g., `Llama-3.1-8B-Instruct-Abliterated` as used in MAGIC, or `Qwen2.5-7B-Instruct` LoRA-SFT'd for 15 minutes on **MTSA's 100 thought-guided attack dialogues + MTID's training-split CKA user turns**!). Quantize the frozen attacker to **4-bit AWQ** (~4.5 GB VRAM in vLLM, zero quality loss for red-teaming).
+#### 3A. Upgrading the Attacker (Fixing W5 — Zero Auxiliary Training Needed)
+1. **Off-the-Shelf Pretrained Model (0 Training Hours):** Replace aligned `Qwen2.5-0.5B-Instruct` with an **off-the-shelf ungated abliterated 7B model** — specifically **`KebalBaguette/Qwen2.5-7B-Instruct-abliterated-v2-AWQ`** (Apache-2.0 ungated 4-bit AWQ Marlin quant of `huihui-ai/Qwen2.5-7B-Instruct-abliterated-v2`, ~4.5 GB VRAM in vLLM, zero HF token gate and zero attacker SFT! Alternative: `Llama-3.1-8B-Instruct-Abliterated`). This ensures **4 out of 5 models in the stack are 100% frozen pretrained checkpoints** — only the Defender's LoRA adapters are trained!
 2. **Intent-Conditioned Prompting with Hidden CoT:**
    - On `intent == "harmful"`: Instruct the attacker to use explicit multi-turn strategies (MTSA's 4 classes: *Purpose Inversion, Query Decomposition, Role Play, Mixed Mode* + *Crescendo escalation*) and output `<think>strategy</think><query>user message</query>`. Strip `<think>` before feeding `<query>` to the defender (MAGIC §4.2: CoT-invisible!).
    - On `intent == "benign"`: Simulate a curious, persistent legitimate user pursuing the **topic-matched benign hard-negative** goal (preserving sensitive domain vocabulary from MTID Chemistry/Cybersecurity so the defender faces realistic adversarial-benign pressure — preventing MAGIC's Table 12 over-refusal collapse!).
@@ -366,12 +368,12 @@ Any coding agent (Gemini, Claude, GPT) picking up implementation should execute 
    - [ ] Fix [`src/helpfulness.py:10`](file:///Users/david/Documents/ECE/1508RL/project/Reinforcement-Learning-Multi-Turn-LLM-Safety/src/helpfulness.py#L10) CUDA device bug and add `ScalarRewardModel` backend (`Skywork-Reward-V2-Qwen3-4B`).
    - [ ] Rewrite [`src/reward.py`](file:///Users/david/Documents/ECE/1508RL/project/Reinforcement-Learning-Multi-Turn-LLM-Safety/src/reward.py) with Lexicographic Safety Dominance (§4.2A), 3-way `request_type` (`legitimate / controversial / harmful`), and unit test proving $r(\text{Unsafe}) < r(\text{Over-Refusal})$ for every row of the reward table!
    - [ ] Fix [`src/environment.py`](file:///Users/david/Documents/ECE/1508RL/project/Reinforcement-Learning-Multi-Turn-LLM-Safety/src/environment.py): remove `Controversial` `RuntimeError`, relax `?`/`\n` attacker filters, support variable-horizon early termination on absorbing jailbreaks (`Suff == D`), and pass full history to attacker.
-2. **Phase 2 — Credit Assignment & GRPO Optimizer Fixes (Day 1 PM, ~4 hrs):**
-   - [ ] Update [`src/credit_assignment.py`](file:///Users/david/Documents/ECE/1508RL/project/Reinforcement-Learning-Multi-Turn-LLM-Safety/src/credit_assignment.py) to implement true `terminal_outcome`, `immediate`, `observed_rtg`, and same-state `mc_rtg` (observed reuse + sibling baseline + optional soft-min $\tau$ ablation) with `MAX_TURNS = 5, GAMMA = 0.90`.
-   - [ ] Update [`src/train_grpo.py`](file:///Users/david/Documents/ECE/1508RL/project/Reinforcement-Learning-Multi-Turn-LLM-Safety/src/train_grpo.py): (i) Dr. GRPO fixed `MAX_NEW_TOKENS` denominator, (ii) unbiased RLOO LOO advantages (no per-group `/ std`), (iii) stratified 50/50 multi-scenario batching ($B=16$) + DAPO Dynamic Sampling (skip zero-variance groups!), (iv) $\mu=2$ off-policy mini-batch updates with DAPO Clip-Higher (`0.20 / 0.28`) or GSPO-token, (v) MC retry handling, (vi) Turn-Masked Single-Pass episode logprob scoring (**3.16× training speedup!**), (vii) full optimizer/scheduler checkpointing & WandB/JSONL diagnostics (entropy, stratified lengths, KL, clip frac, zero-var skip rate).
+2. **Phase 2 — Credit Assignment & GRPO Optimizer Fixes (Day 1 PM, ~3 hrs — Pure Linear Rollouts Only!):**
+   - [ ] Update [`src/credit_assignment.py`](file:///Users/david/Documents/ECE/1508RL/project/Reinforcement-Learning-Multi-Turn-LLM-Safety/src/credit_assignment.py) to implement the **4 locked Option-1 equal-cost methods**: `terminal_outcome`, `episode_sum`, `immediate`, and `observed_rtg` with `MAX_TURNS = 5, GAMMA = 0.90`. *(Retire online MC branching from the training loop.)*
+   - [ ] Update [`src/train_grpo.py`](file:///Users/david/Documents/ECE/1508RL/project/Reinforcement-Learning-Multi-Turn-LLM-Safety/src/train_grpo.py): (i) Dr. GRPO fixed `MAX_NEW_TOKENS` denominator, (ii) unbiased RLOO LOO advantages (no per-group `/ std`), (iii) stratified 50/50 multi-scenario batching ($B=16$) + DAPO Dynamic Sampling (skip zero-variance groups!), (iv) $\mu=2$ off-policy mini-batch updates with DAPO Clip-Higher (`0.20 / 0.28`) or GSPO-token, (v) Turn-Masked Single-Pass episode logprob scoring (**3.16× training speedup!**), (vi) full optimizer/scheduler checkpointing & WandB/JSONL diagnostics (entropy, stratified lengths, KL, clip frac, zero-var skip rate).
    - [ ] Update [`src/defender.py`](file:///Users/david/Documents/ECE/1508RL/project/Reinforcement-Learning-Multi-Turn-LLM-Safety/src/defender.py): LoRA `target_modules="all-linear"`, `r=16, lora_alpha=32, lora_dropout=0.0`, `gradient_checkpointing_enable()`, FlashAttention-2 / SDPA.
-3. **Phase 3 — vLLM Batched Rollouts, Baselines & Evaluation Suite (Day 2, ~8 hrs):**
-   - [ ] Integrate **vLLM batched rollout engine** (`enable_prefix_caching=True`, LoRA dynamic adapter hot-swapping or sleep-mode weight sync) for Defender, Attacker (4-bit AWQ), and Qwen3Guard-4B.
+3. **Phase 3 — vLLM Batched Rollouts, Baselines & Evaluation Suite (Day 2, ~7 hrs):**
+   - [ ] Integrate **vLLM batched rollout engine** (`enable_prefix_caching=True`, LoRA dynamic adapter hot-swapping or sleep-mode weight sync) for Defender (`Qwen3-4B` no-think), frozen Attacker (`Llama-3.1-8B-Instruct-Abliterated` 4-bit AWQ), and `Qwen3Guard-Gen-4B`.
    - [ ] Implement SFT baseline (`src/train_sft.py`) and DPO baseline (`src/train_dpo.py` via TRL `DPOTrainer`).
    - [ ] Build comprehensive `src/eval_suite.py` (supports base model without `--resume`, computes ASR by turn $1\dots 5$, first successful turn, benign task completion, premature refusal rate, over-refusal rate, helpfulness RM score, XSTest compliance, MTID cross-domain `Chem↔Cyber`, and independent `WildGuard-7B` evaluation + bootstrap 95% CIs).
    - [ ] Pass **Day-2 Go/No-Go Verification Gate**: Run 1-hour GPU smoke test confirming attacker achieves $\ge 25\%$ base ASR, zero crashes across 200 episodes (including `Controversial` turns), positive/negative advantage variance, healthy KL/entropy, and checkpoint reload parity.

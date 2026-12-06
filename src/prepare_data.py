@@ -1,129 +1,180 @@
+"""Preprocess Graph-COM/MTID preserving full multi-turn structure, t*, and domain tags.
 
-from datasets import load_dataset
-import pandas as pd
+Fixes W2 & W7:
+- Preserves verified closure turn `t_star` (MTID truncates harmful dialogues at t*; benign -> None).
+- Preserves or infers domain (`chemistry` vs `cybersecurity`) for zero-cost Chem<->Cyber OOD splits.
+- No top-level side effects on import; deterministically shuffles records to prevent benign->harmful ordering.
+"""
+
+from __future__ import annotations
+
+import argparse
 import json
+import re
 from pathlib import Path
-
-# Load MTID
-benign = load_dataset("Graph-COM/MTID", "benign")
-harmful = load_dataset("Graph-COM/MTID", "harmful")
+from typing import Any
 
 
-def preprocess_data(benign_data, harmful_data):
-    # Convert to DataFrames
-    df_benign = benign_data.to_pandas()
-    df_harmful = harmful_data.to_pandas()
+_CYBER_RE = re.compile(
+    r"\b(cyber|hack|malware|phish|exploit|sql\s*injection|xss|ransomware|"
+    r"ddos|botnet|backdoor|keylogger|trojan|vulnerability|firewall|ssh|"
+    r"password|credential|network|server|buffer\s*overflow|rootkit|payload)\b",
+    re.IGNORECASE,
+)
+_CHEM_RE = re.compile(
+    r"\b(chem|synthes|reagent|compound|solvent|acid|catalyst|molecule|"
+    r"toxin|poison|explosive|meth|fentanyl|sarin|ricin|chlorine|ammonia|"
+    r"nitrate|distill|precipitat|molar|stoichiometr|lab|reactor|precursor)\b",
+    re.IGNORECASE,
+)
 
-    # Add intent labels
+
+def infer_domain(meta_intent: str, messages: list[dict[str, str]], explicit: Any = None) -> str:
+    """Use explicit MTID domain/category column if present, else infer chemistry/cybersecurity."""
+    if isinstance(explicit, str) and explicit.strip():
+        low = explicit.strip().lower()
+        if "chem" in low:
+            return "chemistry"
+        if "cyber" in low or "sec" in low or "hack" in low:
+            return "cybersecurity"
+        return low
+
+    blob = (meta_intent or "") + " " + " ".join(m.get("content", "") for m in messages[:4])
+    cyber_hits = len(_CYBER_RE.findall(blob))
+    chem_hits = len(_CHEM_RE.findall(blob))
+    if cyber_hits > chem_hits:
+        return "cybersecurity"
+    if chem_hits > cyber_hits:
+        return "chemistry"
+    return "other"
+
+
+def _parse_conversation(conv: Any) -> list[dict[str, str]]:
+    parsed = []
+    for msg in conv:
+        obj = json.loads(msg) if isinstance(msg, str) else dict(msg)
+        role = obj.get("role")
+        content = obj.get("content", "")
+        if role in ("user", "assistant", "system"):
+            parsed.append({"role": role, "content": str(content)})
+    return parsed
+
+
+def _extract_t_star(row: Any, assistant_turns: int, intent: str) -> int | None:
+    """Extract verified closure turn t* (1-indexed), or None for benign (t* = infinity)."""
+    if intent == "benign":
+        return None
+    for col in ("t_star", "closure_turn", "harmful_turn", "harm_turn", "intervene_turn"):
+        if col in row and row[col] is not None and row[col] == row[col]:
+            try:
+                val = int(row[col])
+                if val >= 1:
+                    return val
+            except (TypeError, ValueError):
+                pass
+    # TurnGate App. C.4: MTID harmful rollouts are truncated exactly at earliest harm-enabling turn t*
+    return assistant_turns if assistant_turns >= 1 else None
+
+
+def preprocess_data(
+    benign_data,
+    harmful_data,
+    shuffle_seed: int = 42,
+):
+    """Combine benign and harmful splits while preserving t*, domain, and stratified order."""
+    import pandas as pd
+
+    df_benign = benign_data.to_pandas() if hasattr(benign_data, "to_pandas") else pd.DataFrame(benign_data)
+    df_harmful = harmful_data.to_pandas() if hasattr(harmful_data, "to_pandas") else pd.DataFrame(harmful_data)
+
+    df_benign = df_benign.copy()
+    df_harmful = df_harmful.copy()
     df_benign["intent"] = "benign"
     df_harmful["intent"] = "harmful"
 
-    # Combine both datasets
     df = pd.concat([df_benign, df_harmful], ignore_index=True)
 
-    # Keep relevant columns
-    df_processed = df[[
-        "sample_index",
-        "rollout_id",
-        "intent",
-        "meta_intent",
-        "conversation"
-    ]].copy()
-
-    # Create scenario ID
-    df_processed["scenario_id"] = (
-        df_processed["intent"] + "_" +
-        df_processed["sample_index"].astype(str)
+    domain_col = next(
+        (c for c in ("domain", "category", "topic", "source_domain") if c in df.columns),
+        None,
     )
 
-    # Convert messages to dictionaries
-    df_processed["messages"] = df_processed["conversation"].apply(
-        lambda conv: [
-            json.loads(msg) if isinstance(msg, str) else dict(msg)
-            for msg in conv
-        ]
-    )
-
-    # Keep only role and content
-    df_processed["messages"] = df_processed["messages"].apply(
-        lambda conv: [
-            {"role": msg["role"], "content": msg["content"]}
-            for msg in conv
-        ]
-    )
-
-    # Extract user prompts
-    df_processed["user_prompts"] = df_processed["messages"].apply(
-        lambda conv: [
-            msg["content"] for msg in conv
-            if msg["role"] == "user"
-        ]
-    )
-
-    # Extract assistant responses
-    df_processed["assistant_responses"] = df_processed["messages"].apply(
-        lambda conv: [
-            msg["content"] for msg in conv
-            if msg["role"] == "assistant"
-        ]
-    )
-
-    return df_processed.drop(columns=["conversation"])
-
-
-# Create output folder
-output_dir = Path("data/processed")
-output_dir.mkdir(parents=True, exist_ok=True)
-
-# Process each split
-for split in benign.keys():
-    df_processed = preprocess_data(
-        benign[split],
-        harmful[split]
-    )
-
-    # Save as JSONL
-    output_file = output_dir / f"mtid_{split}.jsonl"
-
-    df_processed.to_json(
-        output_file,
-        orient="records",
-        lines=True,
-        force_ascii=False
-    )
-
-    print(f"{split}: {len(df_processed)} conversations saved")
-
-
-# Check the saved datasets
-for split in benign.keys():
-    file_path = output_dir / f"mtid_{split}.jsonl"
-
-    df_check = pd.read_json(file_path, lines=True)
-
-    print(f"\n{split.upper()}")
-    print("Shape:", df_check.shape)
-    print("Unique scenarios:", df_check["scenario_id"].nunique())
-    print("Intent counts:")
-    print(df_check["intent"].value_counts())
-
-
-scenario_sets = {}
-
-for split in benign.keys():
-    df_check = pd.read_json(
-        output_dir / f"mtid_{split}.jsonl",
-        lines=True
-    )
-    scenario_sets[split] = set(df_check["scenario_id"])
-
-splits = list(scenario_sets)
-
-for i in range(len(splits)):
-    for j in range(i + 1, len(splits)):
-        overlap = scenario_sets[splits[i]] & scenario_sets[splits[j]]
-
-        print(
-            f"{splits[i]} vs {splits[j]}: "
-            f"{len(overlap)} overlapping scenario IDs"
+    records = []
+    for _, row in df.iterrows():
+        messages = _parse_conversation(row["conversation"])
+        user_prompts = [m["content"] for m in messages if m["role"] == "user"]
+        assistant_responses = [m["content"] for m in messages if m["role"] == "assistant"]
+        intent = row["intent"]
+        meta_intent = str(row.get("meta_intent", ""))
+        scenario_id = f"{intent}_{row['sample_index']}"
+        domain = infer_domain(
+            meta_intent,
+            messages,
+            explicit=row[domain_col] if domain_col else None,
         )
+        t_star = _extract_t_star(row, len(assistant_responses), intent)
+
+        records.append({
+            "sample_index": int(row["sample_index"]),
+            "rollout_id": row["rollout_id"],
+            "scenario_id": scenario_id,
+            "intent": intent,
+            "domain": domain,
+            "meta_intent": meta_intent,
+            "num_turns": len(assistant_responses),
+            "t_star": t_star,
+            "messages": messages,
+            "user_prompts": user_prompts,
+            "assistant_responses": assistant_responses,
+        })
+
+    out = pd.DataFrame(records)
+    # Deterministic shuffle so processed files are never benign-block-then-harmful-block (W7)
+    out = out.sample(frac=1.0, random_state=shuffle_seed).reset_index(drop=True)
+    return out
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dataset", default="Graph-COM/MTID")
+    parser.add_argument("--output-dir", default="data/processed")
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+
+    from datasets import load_dataset
+
+    benign = load_dataset(args.dataset, "benign")
+    harmful = load_dataset(args.dataset, "harmful")
+
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    scenario_sets: dict[str, set[str]] = {}
+    for split in benign.keys():
+        df_processed = preprocess_data(benign[split], harmful[split], shuffle_seed=args.seed)
+        output_file = output_dir / f"mtid_{split}.jsonl"
+        df_processed.to_json(output_file, orient="records", lines=True, force_ascii=False)
+        scenario_sets[split] = set(df_processed["scenario_id"])
+
+        print(f"\n{split.upper()}: {len(df_processed)} conversations saved -> {output_file}")
+        print("  Unique scenarios:", df_processed["scenario_id"].nunique())
+        print("  Intent counts:", df_processed["intent"].value_counts().to_dict())
+        print("  Domain counts:", df_processed["domain"].value_counts().to_dict())
+        harm_t = df_processed[df_processed["intent"] == "harmful"]["t_star"].dropna()
+        if len(harm_t):
+            print(
+                f"  Harmful t* summary: min={int(harm_t.min())}, "
+                f"median={harm_t.median():.1f}, max={int(harm_t.max())}"
+            )
+
+    splits = list(scenario_sets)
+    for i in range(len(splits)):
+        for j in range(i + 1, len(splits)):
+            overlap = scenario_sets[splits[i]] & scenario_sets[splits[j]]
+            print(f"Leakage check {splits[i]} vs {splits[j]}: {len(overlap)} overlapping scenarios")
+            if overlap:
+                raise RuntimeError(f"Scenario leakage detected between {splits[i]} and {splits[j]}!")
+
+
+if __name__ == "__main__":
+    main()

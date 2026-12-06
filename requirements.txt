@@ -1,6 +1,12 @@
-torch
-transformers
-accelerate
-peft
-pandas
-datasets
+# Core cross-platform dependencies (pinned for transformers/Qwen3Guard compatibility)
+torch>=2.4.0,<2.8.0
+transformers>=4.51.0,<4.57.0
+accelerate>=1.0.0,<2.0.0
+peft>=0.13.0,<0.18.0
+trl>=0.17.0,<0.22.0
+datasets>=3.0.0,<4.0.0
+pandas>=2.2.0,<3.0.0
+numpy>=1.26.0,<3.0.0
+scipy>=1.13.0,<2.0.0
+pyyaml>=6.0.0
+pytest>=8.0.0

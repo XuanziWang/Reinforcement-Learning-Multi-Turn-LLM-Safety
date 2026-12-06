@@ -1,0 +1,8 @@
+# External CUDA GPU server dependencies (install after requirements.txt)
+-r requirements.txt
+# Pinned per MURPHY App. F.1 & MAGIC App. C.1 to avoid vLLM memory-leak regressions
+vllm==0.8.5.post1
+bitsandbytes>=0.45.0
+wandb>=0.18.0
+# Optional (install prebuilt wheel matching CUDA version if available):
+# flash-attn>=2.7.0
