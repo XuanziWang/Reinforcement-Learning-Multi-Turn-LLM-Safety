@@ -91,7 +91,7 @@ def batch_stats(eps, cfg):
 def cmd_train(cfg, args):
     import torch
     from .defender import Policy
-    from .grpo import build_items, grpo_step
+    from .grpo import build_items, grpo_step, lr_at
     from . import data
 
     tc = cfg.train
@@ -124,6 +124,9 @@ def cmd_train(cfg, args):
     for step in range(start, tc.steps):
         t0 = time.time()
         timing.reset()
+        lr = lr_at(step, tc.steps, tc)
+        for g in opt.param_groups:
+            g["lr"] = lr
         _seed_all(tc.seed * 100003 + step)              # the same sampling seed per step in every arm
         eps = make_group_episodes([index[s] for s in sched[step]], tc.G)
         run_episodes(policy, attacker, annotator, eps, cfg, terminate=True)
@@ -137,7 +140,7 @@ def cmd_train(cfg, args):
         items = build_items(eps, A, tied)
         with timing.phase("update"):
             diag = grpo_step(policy, opt, items, tc, _l_norm(cfg))
-        row = {"step": step, "arm": tc.arm, "scale": s, "items": len(items),
+        row = {"step": step, "arm": tc.arm, "lr": lr, "scale": s, "items": len(items),
                "tied_groups": len(tied) / max(1, len({e.group for e in eps})),
                "sec": time.time() - t0, "sec_rollout": t_roll, **batch_stats(eps, cfg), **diag,
                **timing.snapshot(), **_attacker_stats(attacker), **timing.cuda_memory()}

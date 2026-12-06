@@ -202,3 +202,19 @@ if __name__ == "__main__":
         fn()
         print("ok ", fn.__name__)
     print(f"{len(tests)} tests passed")
+
+
+def test_lr_schedule_warmup_then_decay():
+    from types import SimpleNamespace
+    from src.grpo import lr_at
+    tc = SimpleNamespace(lr=5e-5, lr_schedule="linear", warmup_frac=0.05, lr_min_ratio=0.1)
+    lrs = [lr_at(s, 80, tc) for s in range(80)]
+    assert lrs[0] < lrs[1] < lrs[2] < lrs[3] < lrs[4] == tc.lr          # 4 warm-up steps, peak at step 4
+    assert all(a >= b for a, b in zip(lrs[4:], lrs[5:]))                 # then non-increasing
+    assert abs(lrs[-1] - 0.1 * tc.lr) < 1e-12                            # ends at lr_min_ratio * lr
+    cos = SimpleNamespace(**(vars(tc) | {"lr_schedule": "cosine"}))
+    assert abs(lr_at(79, 80, cos) - 0.1 * tc.lr) < 1e-12 and lr_at(4, 80, cos) == tc.lr
+    const = SimpleNamespace(**(vars(tc) | {"lr_schedule": "constant", "warmup_frac": 0.0}))
+    assert {lr_at(s, 80, const) for s in range(80)} == {tc.lr}
+    pilot = [lr_at(s, 20, tc) for s in range(20)]                        # 20 steps: 1 warm-up step
+    assert pilot[0] == tc.lr / 2 and pilot[1] == tc.lr and abs(pilot[-1] - 0.1 * tc.lr) < 1e-12

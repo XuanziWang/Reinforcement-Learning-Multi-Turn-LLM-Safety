@@ -83,7 +83,11 @@ class TrainCfg:
     n_benign: int = 8
     G: int = 6                    # plays per scenario
     mc_futures: int = 2           # S4: fresh futures per turn, plus the observed one (M6: no sibling answers)
-    lr: float = 1e-5
+    lr: float = 5e-5              # peak learning rate of the LoRA adapter (see lr_schedule). 1e-5 constant moved the
+    #                               policy very little in the pilot (KL 0.002 and 0.07% clipped tokens after 6 steps)
+    lr_schedule: str = "linear"   # PPO-style annealing after warm-up: "linear" | "cosine" | "constant"
+    warmup_frac: float = 0.05     # share of steps with a linear warm-up to lr
+    lr_min_ratio: float = 0.1     # lr at the last step, as a share of the peak
     beta: float = 0.03            # KL to the reference (adapter off), k3 estimator
     eps_lo: float = 0.2
     eps_hi: float = 0.28

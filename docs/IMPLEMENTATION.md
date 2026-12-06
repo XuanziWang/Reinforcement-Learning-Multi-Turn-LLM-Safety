@@ -224,6 +224,15 @@ Everything below was decided before any arm was trained: only base-model screens
     98304, `env.gen_batch` 128, guard/judge/reward model `env.judge_batch` 64 and `env.judge_token_budget` 65536
     (capped at 4096 on GPUs under 20 GB), and update `train.micro_bs` 8, `train.score_micro_bs` 16,
     `train.logp_token_budget` 32768.
+- **Learning-rate schedule.** With a constant 1e-5, six pilot steps moved the policy very little: KL to the
+  reference 0.002-0.003 and 0.07% of tokens clipped (PPO practice considers clip fractions of a few percent healthy).
+  The adapter now trains with a PPO-style annealed rate (`grpo.lr_at`), the same for every arm: linear warm-up over
+  the first 5% of steps to a peak `train.lr` = 5e-5, then linear decay to 10% of the peak at the last step
+  (`train.lr_schedule` linear | cosine | constant, `train.warmup_frac`, `train.lr_min_ratio`). For 80 steps:
+  1e-5, 2e-5, 3e-5, 4e-5, 5e-5 at steps 0-4, then 4e-5 at step 20, 2.8e-5 at 40, 1.6e-5 at 60 and 5e-6 at 79.
+  The rate is a function of the step, so resumed runs continue it, and every log row records `lr`. The pilot's S3
+  run was restarted with it; its first steps at constant 1e-5 are kept in `outputs/pilot05/runs_old/` (same
+  sampling seeds per step, so the two are directly comparable).
 - **Pilot first.** Both queues run the whole pipeline with the 0.5B defender under `outputs/pilot05/` first.
   `src/pilot_check.py` must pass before `outputs/pilot05/PILOT_OK` is written, and every 1.5B job waits for it.
 
