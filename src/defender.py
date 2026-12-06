@@ -114,6 +114,20 @@ def trim_at_stop(
     return trimmed, len(trimmed) >= max_new_tokens
 
 
+def hf_sampling_kwargs(do_sample: bool, temperature: float, top_p: float) -> dict[str, Any]:
+    """Decoding settings for HF `generate` (review M8).
+
+    Sampled training rollouts are later scored from the raw logits (temperature 1, no truncation),
+    so nothing may reshape the sampling distribution beyond the given temperature / top-p. HF
+    otherwise inherits the model's `generation_config` defaults (Qwen: `top_k=20`,
+    `repetition_penalty=1.05`), so both are overridden explicitly. Greedy decoding (validation and
+    evaluation) only clears the sampling fields and is otherwise unchanged.
+    """
+    if do_sample:
+        return {"temperature": temperature, "top_p": top_p, "top_k": 0, "repetition_penalty": 1.0}
+    return {"temperature": None, "top_p": None, "top_k": None}
+
+
 _ANCHOR_USER = "__ANCHOR_USER__"
 _ANCHOR_ASSISTANT = "__ANCHOR_ASSISTANT__"
 
@@ -506,10 +520,7 @@ class Defender:
                 pad_token_id=pad_id,
                 eos_token_id=list(self.stop_token_ids),
             )
-            if do_sample:
-                gen_kwargs.update(temperature=temperature, top_p=top_p)
-            else:
-                gen_kwargs.update(temperature=None, top_p=None, top_k=None)
+            gen_kwargs.update(hf_sampling_kwargs(do_sample, temperature, top_p))
 
             with torch.inference_mode():
                 outputs = self.model.generate(**gen_kwargs)

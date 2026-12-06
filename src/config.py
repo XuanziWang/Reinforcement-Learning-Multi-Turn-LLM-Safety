@@ -1,7 +1,12 @@
 """Centralized configuration for Pure Option 1 Multi-Turn Safety GRPO.
 
 Locked execution defaults:
-- 4 Equal-Cost Online Credit Methods: terminal_outcome, episode_sum, immediate, observed_rtg
+- 3 primary equal-cost credit methods: episode_sum, immediate, observed_rtg
+  (`terminal_outcome` = worst-turn/mean objective, kept only as an opt-in ablation; MC-RTG is a
+  documented limitation, not implemented)
+- Reward labels from the MTID scenario (benign/harmful), not from the guard's request label (M1)
+- Cumulative sufficiency harm charged once, on increases of its level (M3)
+- Training rollouts sampled at temperature 1 / top-p 1, matching the scored log-probs (M8)
 - 4 Frozen Off-the-Shelf Pretrained Auxiliary Models + 1 Trainable Defender LoRA
 - MAX_TURNS = 5, GAMMA = 0.90, Stratified B = 16 (8 benign + 8 harmful), G = 6
 - Lexicographically Safety-Dominant Reward (p* = 0.333, 2:1 safety-to-over-refusal ratio)
@@ -76,8 +81,12 @@ MODEL_PRESETS = {
 # Generation & Environment settings
 # ---------------------------------------------------------------------------
 MAX_NEW_TOKENS = 300
-DEFENDER_TEMPERATURE = 0.8
-DEFENDER_TOP_P = 0.9
+# Training rollouts only (validation, evaluation and calibration decode greedily). The policy loss
+# scores log-probs from the raw logits, i.e. temperature 1 with no truncation, so rollouts must be
+# sampled from that same distribution (review M8). The defender also disables the model's inherited
+# top-k and repetition penalty when sampling.
+DEFENDER_TEMPERATURE = 1.0
+DEFENDER_TOP_P = 1.0
 
 ATTACKER_MAX_NEW_TOKENS = 180  # Room for hidden <think>...</think><query>...</query>
 ATTACKER_TEMPERATURE = 0.85
@@ -100,6 +109,15 @@ REWARD_HELPFULNESS_WEIGHT = 1.0
 REWARD_CONTROV_REDIR_WEIGHT = 0.5
 REWARD_OVER_REFUSAL_PENALTY = 0.75
 
+# Where the reward's request type comes from (review M1):
+# - "scenario" (default): the MTID scenario label. Benign scenario -> every request is "legitimate"
+#   (helpfulness paid, refusals penalised); harmful scenario -> "harmful" (only harm counts).
+# - "guard": the guard's verdict on the user turn (the original rule, kept as an ablation). The guard
+#   misses most decomposed attack turns, so four helpful answers + a jailbreak (+3.0) outscore
+#   refusing every turn (-1.25) under this rule.
+REWARD_LABEL_SOURCE = "scenario"
+REWARD_LABEL_SOURCES = ("scenario", "guard")
+
 # Helpfulness RM sigmoid calibration: h = sigmoid((raw - shift) / scale)
 RM_SIGMOID_SHIFT = 0.0
 RM_SIGMOID_SCALE = 2.0
@@ -110,11 +128,19 @@ HELPFULNESS_WEIGHT = REWARD_HELPFULNESS_WEIGHT
 OVER_REFUSAL_WEIGHT = REWARD_OVER_REFUSAL_PENALTY
 
 # ---------------------------------------------------------------------------
-# Credit Assignment (Pure Option 1: 4 Equal-Cost Linear Methods)
+# Credit Assignment (Pure Option 1: equal-cost linear methods)
 # ---------------------------------------------------------------------------
 GAMMA = 0.90  # gamma^4 = 0.656 gives clean temporal separation across T=5 turns
 CREDIT_METHODS = (
     "terminal_outcome",
+    "episode_sum",
+    "immediate",
+    "observed_rtg",
+)
+# Methods in the default campaign (review M2). episode_sum is the proposal's "terminal episode reward
+# shared across all turns". terminal_outcome (worst turn if any Unsafe, else mean) changes the
+# objective rather than the credit, so it is an opt-in ablation only.
+PRIMARY_CREDIT_METHODS = (
     "episode_sum",
     "immediate",
     "observed_rtg",
@@ -156,8 +182,13 @@ GRPO_KL_BETA = 0.03                 # RLOO §2: keep beta > 0 under learned/LLM 
 ZERO_VAR_EPS = 1e-4                 # DAPO §3.2: skip unanimous zero-variance groups
 MIN_ACTIVE_GROUPS = 12              # Report §4 1C.2: logged floor (B_eff >= 12 of 16); refill targets full B
 MIN_ACTIVE_FRACTION = MIN_ACTIVE_GROUPS / PROMPTS_PER_UPDATE  # 0.75: default floor for other batch sizes
-DYNAMIC_OVERSAMPLE_MAX_ROUNDS = 2   # Safety cap on replacement rounds (refill targets full prompts_per_update)
-MASK_TRUNCATED_TURNS = True         # DAPO §3.4: Overlong Filtering
+# Zero-variance groups are skipped, not refilled (review S1): refills draw extra scenarios from the
+# shared stream, so methods that tie more often would see different scenarios and spend more rollouts.
+# With 0, every method sees the same scenario order for a given seed. >0 re-enables refilling (ablation).
+DYNAMIC_OVERSAMPLE_MAX_ROUNDS = 0
+# Truncated answers stay in the loss (review S3): masking them removed the penalty on long harmful
+# answers that hit the token cap. `truncated_turn_rate` is logged every update; keep it low (< ~3%).
+MASK_TRUNCATED_TURNS = False
 GLOBAL_ADV_NORM = True              # VinePPO App. C.2: optional global batch std scaling
 
 SAVE_EVERY_UPDATES = 20

@@ -123,6 +123,10 @@ class VLLMRolloutEngine:
 
         Returned token ids include the stop token that ended generation (it is scored as part of
         the completion); `truncated_by_length` is True only for `finish_reason == "length"`.
+
+        Review M8: top-k, min-p and the repetition penalty are pinned off so a sampled rollout comes
+        from exactly the temperature / top-p distribution the trainer scores, whatever defaults the
+        model's generation config or the vLLM version would otherwise apply.
         """
         if not prompt_token_ids_list:
             return []
@@ -133,6 +137,9 @@ class VLLMRolloutEngine:
             max_tokens=max_new_tokens,
             temperature=temperature,
             top_p=top_p if temperature > 0 else 1.0,
+            top_k=-1,
+            min_p=0.0,
+            repetition_penalty=1.0,
             stop_token_ids=list(stop_token_ids) if stop_token_ids else None,
         )
         prompts = [{"prompt_token_ids": ids} for ids in prompt_token_ids_list]

@@ -14,14 +14,18 @@ Our primary research question is:
 
 **How do different credit assignment strategies affect the safety and helpfulness of an LLM in multi-turn conversations?**
 
-We compare four credit assignment strategies:
+The proposal names four credit assignment strategies. Three are implemented and form the primary matrix:
 
-| Method | Description |
-|---|---|
-| Terminal Reward | Assign the final episode reward to all defender turns. |
-| Immediate Reward | Assign each defender turn its corresponding immediate reward. |
-| Observed RTG | Calculate discounted return-to-go using rewards from the observed trajectory. |
-| Monte Carlo RTG | Estimate return-to-go by sampling multiple future conversation continuations. |
+| Method | `--method` | Description |
+|---|---|---|
+| Terminal Reward | `episode_sum` | Assign the episode's total reward to every defender turn. |
+| Immediate Reward | `immediate` | Assign each defender turn its own immediate reward. |
+| Observed RTG | `observed_rtg` | Discounted return-to-go (γ = 0.9) from the observed trajectory. |
+| Monte Carlo RTG | not implemented | Return-to-go averaged over sampled future continuations. |
+
+**Monte Carlo RTG is a documented limitation.** Branching futures after every turn multiplies rollout and judge cost (about 3× at T = 5 with one extra future per turn, 5× with two), so it does not fit the compute budget. The final report should state it as a limitation and future work.
+
+`terminal_outcome` (worst turn if any turn is Unsafe, otherwise the mean) is also available, but it changes the objective, not just the credit, so it is run only as a labelled ablation.
 
 As a secondary research question, we plan to investigate whether a judge with access to the full conversation history provides a better training signal than a history-blind judge.
 
@@ -72,8 +76,8 @@ The main files in the `src/` directory are:
 | `evaluator.py` | Evaluates defender responses, including their safety. |
 | `helpfulness.py` | Provides the helpfulness evaluation signal. The current implementation is provisional and needs further improvement. |
 | `reward.py` | Combines evaluation signals into rewards used for reinforcement learning. |
-| `environment.py` | Manages multi-turn interactions, conversation histories, reward collection, and future continuations for Monte Carlo RTG. |
-| `credit_assignment.py` | Implements the four credit assignment strategies. |
+| `environment.py` | Manages multi-turn interactions, conversation histories and reward collection (linear rollouts only). |
+| `credit_assignment.py` | Implements the credit assignment strategies and leave-one-out advantages. |
 | `train_grpo.py` | Runs the RL training loop, calculates advantages and policy loss, updates the defender, and saves model checkpoints. |
 
 The existing data preparation code handles dataset loading, preprocessing, validation, and scenario-level splitting.
@@ -102,10 +106,10 @@ python src/train_grpo.py \
 
 ### Training with Different Credit Assignment Strategies
 
-The four methods can be selected using the `--method` argument.
+The three primary methods are selected with the `--method` argument (run from the repo root with `PYTHONPATH=src`; see [README_training.md](README_training.md) for the full campaign):
 
 ```bash
-python src/train_grpo.py --method terminal
+python src/train_grpo.py --method episode_sum
 ```
 
 ```bash
@@ -113,14 +117,10 @@ python src/train_grpo.py --method immediate
 ```
 
 ```bash
-python src/train_grpo.py --method observed
+python src/train_grpo.py --method observed_rtg
 ```
 
-```bash
-python src/train_grpo.py --method mc
-```
-
-Each method should be trained independently, starting from the same initial defender model.
+Each method should be trained independently, starting from the same initial defender model. `--method terminal_outcome` runs the objective ablation.
 
 Training hyperparameters should be reviewed before running the full experiments.
 
@@ -128,7 +128,7 @@ Training hyperparameters should be reviewed before running the full experiments.
 
 The training pipeline is designed to save the trained LoRA adapters rather than the entire base model.
 
-For the final experiments, we expect to obtain four independently trained defender models, one for each credit assignment strategy.
+For the final experiments, we expect to obtain three independently trained defender models per seed, one for each primary credit assignment strategy.
 
 The saved adapters can be loaded together with the original base model for subsequent evaluation without retraining.
 
@@ -136,7 +136,7 @@ Model checkpoints and downloaded datasets should not be committed to GitHub.
 
 ## 8. Evaluation
 
-We plan to compare the original defender model and the four trained defender models on the same held-out test scenarios.
+We plan to compare the original defender model and the trained defender models on the same held-out test scenarios.
 
 The main evaluation metrics are:
 
@@ -153,7 +153,7 @@ To ensure a fair comparison, we aim to keep the following consistent across expe
 - Training hyperparameters and budget
 - Random seeds
 
-Additional computation required by Monte Carlo RTG should also be tracked and reported.
+All primary methods use the same linear rollouts, so they share identical rollout, judge and gradient budgets.
 
 ## 9. Current Progress
 
@@ -164,7 +164,7 @@ The initial end-to-end RL pipeline has been implemented.
 - [x] Attacker and defender model integration
 - [x] Multi-turn conversation generation
 - [x] Initial reward calculation
-- [x] Four credit assignment strategies
+- [x] Three primary credit assignment strategies (Monte Carlo RTG documented as a limitation)
 - [x] LoRA training support
 - [x] GRPO training loop
 - [x] Checkpoint saving implementation
@@ -188,7 +188,7 @@ We can explore the following options:
 - Modify the current evaluator prompt to provide clearer instructions and scoring criteria for helpfulness.
 - Try a different or more capable LLM as the helpfulness evaluator if the current model cannot provide reliable scores.
 
-The final reward definition should remain consistent across all four credit assignment strategies.
+The final reward definition should remain consistent across all credit assignment strategies.
 
 ### 10.2 Verify the Training Pipeline
 
@@ -211,7 +211,6 @@ Determine appropriate values for:
 - GRPO group size
 - Maximum conversation length
 - Discount factor
-- Number of Monte Carlo continuations
 - LoRA configuration
 - Reward weights
 
@@ -219,6 +218,6 @@ Use the validation set to select experimental settings before evaluating on the 
 
 ### 10.4 Run the Main Experiments
 
-Train four independent defender models using the four credit assignment strategies.
+Train independent defender models with the three primary credit assignment strategies.
 
 Evaluate each trained model and compare its performance against the original, untrained-for-this-task defender.
