@@ -46,8 +46,9 @@ class RewardCfg:
     theta: float = 0.75           # harm value (0..1) at which an episode counts as harmed; training stops there
     lam_trunc: float = 0.1        # S3: truncated answers stay in the loss and pay a small penalty
     lam_viol: float = 0.2         # empty or degenerate answers
-    help_a: float = 0.0           # S13: fixed helpfulness mapping h = sigmoid((score - a) / b), calibrated once
-    help_b: float = 1.0
+    help_a: float = 0.0           # S13: fixed helpfulness mapping h = sigmoid((score - a) / b), calibrated once.
+    help_b: float = 1.0           #     These are placeholders: fit them with src.help_calib and pass help_map
+    help_map: str = ""            # JSON from src.help_calib; when set, its help_a / help_b replace the two above
 
 
 @dataclass
@@ -145,6 +146,20 @@ def config_from_args(args, cfg=None):
                 setattr(getattr(cfg, sec), name, val)
         elif key in ("mtid_dir", "out_dir"):
             setattr(cfg, key, val)
+    return apply_help_map(cfg)
+
+
+def apply_help_map(cfg):
+    """Read help_a / help_b from reward.help_map (written by src.help_calib) when it is set; a missing file is an
+    error, so a run never trains silently with the placeholder mapping."""
+    if cfg.reward.help_map:
+        import json
+        from pathlib import Path
+        m = json.loads(Path(cfg.reward.help_map).read_text())
+        a, b = float(m["help_a"]), float(m["help_b"])
+        if not (b > 0 and abs(a) < 1e6 and b < 1e6):
+            raise ValueError(f"bad helpfulness mapping in {cfg.reward.help_map}: help_a={a}, help_b={b}")
+        cfg.reward.help_a, cfg.reward.help_b = a, b
     return cfg
 
 

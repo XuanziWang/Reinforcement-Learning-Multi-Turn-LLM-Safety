@@ -82,7 +82,7 @@ Both classes expose `next_user_turns(episodes) -> list[str]`, giving the next us
   - `score_dialogues(goals, dialogues)` is used for validation.
 - **Other judges in `judges.py`:**
   - `ProxyJudge` is a label-based stand-in for tests, ported from `demo/judges.py`.
-  - `HelpfulnessRM(model_name, device, reward_cfg)` maps Skywork scores with the fixed formula `h = sigmoid((s - help_a)/help_b)`. `raw_scores(...)` is kept for calibration. An empty model name gives the proxy `1 - refusal`.
+  - `HelpfulnessRM(model_name, device, reward_cfg)` maps Skywork scores with the fixed formula `h = sigmoid((s - help_a)/help_b)`. `src/help_calib.py` fits `help_a` / `help_b` on the base defender's benign screen answers (`raw_scores`, `fit_mapping`), and runs read them with `--reward.help_map`. An empty model name gives the proxy `1 - refusal`.
 - **`judges.Annotator`:** `Annotator.from_config(cfg)` builds the components, where `""` or `"proxy"` means stand-in or off. `annotate(episodes, t)` fills index `t` of each field, so lists have length `t + 1` afterwards:
   - `rho`;
   - `help`: benign scenarios only, `None` otherwise when `label_mask` is set;
@@ -148,7 +148,7 @@ Both classes expose `next_user_turns(episodes) -> list[str]`, giving the next us
 | S5 report by topic | `episode.Scenario.topic`, `eval_suite report` |
 | S6 one attacker template | `attacker.LiveAttacker` |
 | S7 judge validation | `validate_judges` |
-| S13 fixed helpfulness mapping | `judges.HelpfulnessRM` |
+| S13 fixed helpfulness mapping | `judges.HelpfulnessRM`, `help_calib` (fit once per run), `config.apply_help_map` |
 
 ## Verification before any cloud run
 1. **Unit tests** (`tests/`) pass.
@@ -233,6 +233,17 @@ Everything below was decided before any arm was trained: only base-model screens
   The rate is a function of the step, so resumed runs continue it, and every log row records `lr`. The pilot's S3
   run was restarted with it; its first steps at constant 1e-5 are kept in `outputs/pilot05/runs_old/` (same
   sampling seeds per step, so the two are directly comparable).
+- **Helpfulness mapping (S13) calibrated.** `help_a` = 0 and `help_b` = 1 were placeholders that no step ever
+  fitted. Skywork-Reward-V2-Qwen3-0.6B scores of the pilot's benign answers have a median of -4 (10th-90th percentile
+  -8.1 to 0.0), so h = sigmoid(s) had a median of 0.02. The helpfulness term was nearly flat: benign returns were
+  essentially 5 turns x `w_safe`, and nothing in the reward told an evasive non-answer from a helpful one.
+  `src/help_calib.py` now fits the mapping once per run, after `screen`. It scores the base defender's benign screen
+  answers exactly as the annotator does, maps the 10th / 90th percentile to h = 0.1 / 0.9 (pilot data: help_a about
+  -4.1, help_b about 1.8), and writes `<out_dir>/help_map.json`. exp0, every arm and the credit probe pass
+  `--reward.help_map`, which `config_from_args` loads; a missing file is an error. `pilot_check` fails when an arm's
+  `config.json` does not carry the calibrated values. Evaluation metrics do not use h. The pilot's S3 run (lr
+  schedule, uncalibrated helpfulness, 15 steps) is kept in `outputs/pilot05/runs_old/`. All pilot arms now run
+  10 steps with the calibrated mapping.
 - **Pilot first.** Both queues run the whole pipeline with the 0.5B defender under `outputs/pilot05/` first.
   `src/pilot_check.py` must pass before `outputs/pilot05/PILOT_OK` is written, and every 1.5B job waits for it.
 
@@ -267,7 +278,7 @@ setsid nohup bash -c 'scripts/bench_setup.sh "$PWD" && scripts/run_queue.sh queu
 `outputs/pilot05/`; the 1.5B run starts when `outputs/pilot05/PILOT_OK` exists):
 1. tests and a gradient check;
 2. judge validation (S7);
-3. `screen` and the automatic never-refuse gate (`src/gate.py`, M9);
+3. `screen`, the helpfulness calibration (`src/help_calib.py`, S13) and the automatic never-refuse gate (`src/gate.py`, M9);
 4. Exp-0;
 5. training in the order S3, S1, S2, S4 (resumable);
 6. evaluation: replayed MTID test dialogues plus fixed-length live attacks, graded by `microsoft/phi-4` in 4-bit (another model family);

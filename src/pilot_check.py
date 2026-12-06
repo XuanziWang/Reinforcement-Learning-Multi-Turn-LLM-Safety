@@ -2,8 +2,9 @@
 
     python -m src.pilot_check --dir outputs/pilot05 --seed 0
 
-Checks that every arm finished all its steps with finite statistics and a KL far from blow-up, and that the evaluation
-report has graded dialogues for the base model and every arm in every setting. Prints a summary table, writes it to
+Checks that every arm finished all its steps with finite statistics and a KL far from blow-up (and, when
+<dir>/help_map.json exists, trained with that calibrated helpfulness mapping), and that the evaluation report has
+graded dialogues for the base model and every arm in every setting. Prints a summary table, writes it to
 <dir>/pilot_check_seed<seed>.json, and exits 1 if anything is wrong. The bench queues create <dir>/PILOT_OK only when
 this passes, and every job of the full run waits for that marker.
 """
@@ -25,7 +26,16 @@ def _rows(path):
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
-def check_runs(d, seed, max_kl):
+def load_help_map(d):
+    """help_a / help_b from <dir>/help_map.json (src.help_calib), or None when the pilot did not calibrate."""
+    path = d / "help_map.json"
+    if not path.exists():
+        return None
+    m = json.loads(path.read_text())
+    return {"help_a": float(m["help_a"]), "help_b": float(m["help_b"])}
+
+
+def check_runs(d, seed, max_kl, help_map=None):
     problems, summary = [], {}
     for arm in ARMS:
         run = d / "runs" / f"{arm}_live_seed{seed}"
@@ -37,6 +47,10 @@ def check_runs(d, seed, max_kl):
             continue
         cfg = json.loads((run / "config.json").read_text()) if (run / "config.json").exists() else {}
         want = cfg.get("train", {}).get("steps")
+        if help_map is not None:
+            used = {k: cfg.get("reward", {}).get(k) for k in ("help_a", "help_b")}
+            if any(used[k] is None or abs(used[k] - help_map[k]) > 1e-6 for k in used):
+                problems.append(f"{arm}: trained with helpfulness mapping {used}, not the calibrated {help_map}")
         steps = {r.get("step") for r in rows}
         if want and len(steps) < want:
             problems.append(f"{arm}: {len(steps)} of {want} steps logged")
@@ -89,7 +103,7 @@ def main(argv=None):
     p.add_argument("--min_methods", type=int, default=5, help="base + four arms (the warm start is optional)")
     args = p.parse_args(argv)
     d = Path(args.dir)
-    rp, rs = check_runs(d, args.seed, args.max_kl)
+    rp, rs = check_runs(d, args.seed, args.max_kl, load_help_map(d))
     ep, es = check_report(d, args.seed, args.min_methods)
     problems = rp + ep
     out = {"ok": not problems, "problems": problems, "runs": rs, "report": es}
