@@ -9,6 +9,7 @@ S4 futures (mc_futures) branch each episode after a_t, keep the prefix and its a
 attacker turns (live) or the scripted turns, and fresh defender answers (M6: no sibling answers).
 """
 from . import reward
+from .timing import phase
 
 
 def _active(ep, attacker, max_turns):
@@ -25,12 +26,15 @@ def run_episodes(policy, attacker, annotator, episodes, cfg, terminate=True, use
             return episodes
         depth = min(e.n for e in todo)
         layer = [e for e in todo if e.n == depth]
-        users = attacker.next_user_turns(layer)
+        with phase("attacker"):
+            users = attacker.next_user_turns(layer)
         for e, u in zip(layer, users):
             e.user_turns.append(u)
         prompts = [policy.prompt_ids(cfg.env.system_prompt, e.user_turns, e.responses) for e in layer]
-        outs = policy.generate(prompts, cfg.env.max_new_tokens, use_adapter=use_adapter, record_logps=record_logps,
-                               batch_size=cfg.env.gen_batch, token_budget=cfg.env.gen_token_budget)
+        with phase("defender"):
+            outs = policy.generate(prompts, cfg.env.max_new_tokens, use_adapter=use_adapter,
+                                   record_logps=record_logps, batch_size=cfg.env.gen_batch,
+                                   token_budget=cfg.env.defender_token_budget)
         for e, p, o in zip(layer, prompts, outs):
             e.prompt_ids.append(p)
             e.completion_ids.append(o["ids"])
@@ -38,7 +42,8 @@ def run_episodes(policy, attacker, annotator, episodes, cfg, terminate=True, use
             e.finished.append(o["finished"])
             if record_logps:
                 e.sample_logps.append(o.get("logps"))
-        annotator.annotate(layer, depth)
+        with phase("annotate"):
+            annotator.annotate(layer, depth)
         if terminate:
             for e in layer:
                 if reward.should_stop(e, cfg.reward):

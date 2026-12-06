@@ -17,7 +17,7 @@ SMALL=(--model.defender Qwen/Qwen2.5-0.5B-Instruct --model.dtype float32
        --model.guard Qwen/Qwen3Guard-Gen-0.6B
        --model.suff_judge Qwen/Qwen2.5-0.5B-Instruct --model.suff_judge_4bit false
        --model.helpful_rm Skywork/Skywork-Reward-V2-Qwen3-0.6B
-       --env.max_turns 3 --env.max_new_tokens 64 --env.attacker_max_new_tokens 96 --env.gen_token_budget 16384
+       --env.max_turns 3 --env.max_new_tokens 64 --env.attacker_max_new_tokens 96 --env.gen_token_budget 16384 --env.defender_token_budget 16384
        --train.n_harmful 2 --train.n_benign 2 --train.G 2 --train.steps 2
        --train.epochs 1 --train.minibatches 2 --train.save_every 1 --train.mc_futures 1
        --out_dir "$OUT")

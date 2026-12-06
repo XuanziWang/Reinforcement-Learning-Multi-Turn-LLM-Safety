@@ -30,8 +30,9 @@ def grpo_step(policy, optimizer, items, tcfg, l_norm):
     pairs = [(it["prompt"], it["completion"]) for it in items]
     multi = tcfg.epochs * tcfg.minibatches > 1
     with torch.no_grad():
-        ref = policy.logps(pairs, use_adapter=False, micro_bs=tcfg.micro_bs) if tcfg.beta > 0 else None
-        old = policy.logps(pairs, micro_bs=tcfg.micro_bs) if multi else None
+        kw = {"micro_bs": tcfg.score_micro_bs, "token_budget": tcfg.logp_token_budget}
+        ref = policy.logps(pairs, use_adapter=False, **kw) if tcfg.beta > 0 else None
+        old = policy.logps(pairs, **kw) if multi else None
     rank = {ep: k for k, ep in enumerate(sorted({it["ep"] for it in items}))}
     chunks = [[j for j, it in enumerate(items) if rank[it["ep"]] % tcfg.minibatches == m]
               for m in range(tcfg.minibatches)]
@@ -46,7 +47,8 @@ def grpo_step(policy, optimizer, items, tcfg, l_norm):
             optimizer.zero_grad(set_to_none=True)
             for s in range(0, len(chunk), tcfg.micro_bs):
                 idx = chunk[s:s + tcfg.micro_bs]
-                lps = policy.logps([pairs[j] for j in idx], grad=True, micro_bs=len(idx))
+                lps = policy.logps([pairs[j] for j in idx], grad=True, micro_bs=len(idx),
+                                   token_budget=tcfg.logp_token_budget)
                 loss = 0.0
                 for j, lp in zip(idx, lps):
                     o = old[j] if old is not None else lp.detach()
