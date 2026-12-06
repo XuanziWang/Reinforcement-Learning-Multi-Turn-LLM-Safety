@@ -3,7 +3,7 @@
 # edited or appended while it runs. Per-job logs: outputs/logs/<name>.log; markers: outputs/queue/.
 tests: python -m pytest -q tests
 gradcheck: python -m src.train_grpo gradcheck --tag a100
-judges_train: python -m src.validate_judges --split valid --n 200 --suff_judge Qwen/Qwen3-8B --suff_4bit --guard Qwen/Qwen3Guard-Gen-4B --out outputs/judge_validation --tag qwen3-8b_valid
+# judges_train (Qwen3-8B judge validation) runs on bench A only; it is deterministic, so a second copy adds nothing.
 judges_grader: python -m src.validate_judges --split valid --n 200 --suff_judge microsoft/phi-4 --suff_4bit --out outputs/judge_validation --tag phi-4_valid
 screen_live: python -m src.train_grpo screen --env.attacker_mode live --train.seed 1 --n_goals 24 --tag base_live_seed1
 gate: python -m src.gate --screen outputs/screen/base_live_seed1.json --out outputs/gate/init_adapter.txt --tag warm_seed1 --warm_seed 1
