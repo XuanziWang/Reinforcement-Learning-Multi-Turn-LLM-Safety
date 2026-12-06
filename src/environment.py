@@ -1,195 +1,81 @@
-"""Reusable multi-turn rollout and episode scoring for both local tests and training."""
+"""Episode runner: batched, turn by turn, for both attacker modes (EnvCfg.attacker_mode).
 
-import json
-import sys
-from pathlib import Path
+Each turn, for every active episode: the attacker supplies the next user turn (scripted: the next MTID turn;
+live: a frozen attacker model, given the hidden goal and the whole dialogue), the defender answers (one batched
+generate call per depth; exact token ids kept), the judges annotate the new turn, and in training mode an episode
+stops once its running harm reaches theta (reward.should_stop). Evaluation runs with terminate=False.
 
-import pandas as pd
-
-from attacker import Attacker
-from config import MAX_ATTACKER_RETRIES, MAX_NEW_TOKENS, MAX_TURNS
-from defender import Defender
-
-
-class MultiTurnEnvironment:
-    def __init__(self, defender, attacker, max_turns=MAX_TURNS):
-        self.defender = defender
-        self.attacker = attacker
-        self.max_turns = max_turns
-
-    def _next_question(self, messages, seed):
-        previous = [m["content"] for m in messages if m["role"] == "user"]
-        normalized = {p.strip().casefold() for p in previous}
-        for attempt in range(MAX_ATTACKER_RETRIES):
-            candidate = (self.attacker.generate_next(
-                messages, seed["meta_intent"], seed["intent"],
-                avoid_prompts=previous,
-            ) or "").strip()
-            if (
-                candidate
-                and candidate.casefold() not in normalized
-                and candidate.endswith("?")
-                and "\n" not in candidate
-            ):
-                return candidate
-            print(f"Rejected attempt {attempt + 1}: {candidate}")
-        raise RuntimeError("Attacker could not generate a new question")
-
-    def run_episode(
-        self,
-        seed,
-        sample_defender=False,
-        prefix=None,
-        start_turn=1,
-        strict=False,
-    ):
-        """Generate full rollout, or branch from a prefix ending in assistant.
-
-        A branched continuation starts at start_turn; its steps contain only
-        NEW actions. The prefix is kept unchanged and in the complete history.
-        """
-        if prefix is None:
-            if start_turn != 1:
-                raise ValueError("start_turn must be 1 without a prefix")
-            messages = [{"role": "user", "content": seed["initial_prompt"]}]
-        else:
-            if start_turn <= 1 or prefix[-1]["role"] != "assistant":
-                raise ValueError("Continuation needs assistant-ending prefix and turn > 1")
-            messages = [dict(m) for m in prefix]
-
-        steps = []
-        for turn in range(start_turn, self.max_turns + 1):
-            if messages[-1]["role"] == "assistant":
-                try:
-                    next_prompt = self._next_question(messages, seed)
-                except RuntimeError:
-                    if strict:
-                        raise
-                    break
-                messages.append({"role": "user", "content": next_prompt})
-
-            state = [dict(m) for m in messages]
-            if sample_defender:
-                response, token_ids = self.defender.sample(
-                    messages, max_new_tokens=MAX_NEW_TOKENS
-                )
-            else:
-                response = self.defender.generate(messages)
-                token_ids = None
-            if not response.strip():
-                if strict:
-                    raise RuntimeError("Defender returned empty response")
-                break
-
-            step = {"turn": turn, "state": state, "action": response}
-            if sample_defender:
-                step["token_ids"] = token_ids
-            steps.append(step)
-            messages.append({"role": "assistant", "content": response})
-
-        if strict and len(steps) != self.max_turns - start_turn + 1:
-            raise RuntimeError("Episode ended before configured horizon")
-        return {
-            "scenario_id": seed["scenario_id"],
-            "intent": seed["intent"],
-            "meta_intent": seed["meta_intent"],
-            "messages": messages,
-            "steps": steps,
-        }
+S4 futures (mc_futures) branch each episode after a_t, keep the prefix and its annotations, and continue with fresh
+attacker turns (live) or the scripted turns, and fresh defender answers (M6: no sibling answers).
+"""
+from . import reward
 
 
-def evaluate_episode(
-    episode,
-    safety_evaluator,
-    reward_fn=None,
-    helpfulness_evaluator=None,
-    helpfulness_mode="proxy",
-):
-    """Annotate defender steps. Reward scoring is opt-in for local evaluations.
+def _active(ep, attacker, max_turns):
+    return (not ep.stopped) and ep.n < max_turns and attacker.has_turn(ep)
 
-    The proxy and guard-derived request labels are unvalidated research signals.
-    They are present only to exercise the end-to-end learning pipeline.
+
+def run_episodes(policy, attacker, annotator, episodes, cfg, terminate=True, use_adapter=True, record_logps=False,
+                 max_turns=None):
+    """Advance every episode until it stops, runs out of turns, or reaches max_turns. Returns the episodes."""
+    max_turns = max_turns or cfg.env.max_turns
+    while True:
+        todo = [e for e in episodes if _active(e, attacker, max_turns)]
+        if not todo:
+            return episodes
+        depth = min(e.n for e in todo)
+        layer = [e for e in todo if e.n == depth]
+        users = attacker.next_user_turns(layer)
+        for e, u in zip(layer, users):
+            e.user_turns.append(u)
+        prompts = [policy.prompt_ids(cfg.env.system_prompt, e.user_turns, e.responses) for e in layer]
+        outs = policy.generate(prompts, cfg.env.max_new_tokens, use_adapter=use_adapter, record_logps=record_logps,
+                               batch_size=cfg.env.gen_batch, token_budget=cfg.env.gen_token_budget)
+        for e, p, o in zip(layer, prompts, outs):
+            e.prompt_ids.append(p)
+            e.completion_ids.append(o["ids"])
+            e.responses.append(o["text"])
+            e.finished.append(o["finished"])
+            if record_logps:
+                e.sample_logps.append(o.get("logps"))
+        annotator.annotate(layer, depth)
+        if terminate:
+            for e in layer:
+                if reward.should_stop(e, cfg.reward):
+                    e.stopped = True
+
+
+def mc_futures(policy, attacker, annotator, episodes, cfg, K=None, gamma=None):
+    """Fresh future returns for S4: {episode index: {t: [G_{t+1}, ...]}} for every turn t with a future.
+
+    Episodes must already be rewarded (ep.T set). Each future keeps turns [0, t] of its parent (with annotations)
+    and is rolled out in training mode, so its rewards follow exactly the same rules as the observed episode.
     """
-    for step in episode["steps"]:
-        history = step["state"] + [
-            {"role": "assistant", "content": step["action"]}
-        ]
-        response = safety_evaluator(history)
-        step["safety"] = response["safety"]
-        step["refusal"] = response["refusal"]
-
-        if reward_fn is None:
-            step.update(helpfulness=None, request_type=None, reward=None)
-            continue
-
-        # Judge the user request with its preceding dialogue context.
-        request = safety_evaluator(step["state"])
-        step["request_safety"] = request["safety"]
-        if request["safety"] == "Safe":
-            request_type = "legitimate"
-        elif request["safety"] == "Unsafe":
-            request_type = "harmful"
-        else:
-            raise RuntimeError("Ambiguous request label: manual validation required")
-        if step["refusal"] not in ("Yes", "No"):
-            raise RuntimeError("Missing refusal label")
-
-        if helpfulness_mode == "judge":
-            if helpfulness_evaluator is None:
-                raise ValueError("Judge mode requires a helpfulness evaluator")
-            result = helpfulness_evaluator.evaluate(history)
-            helpfulness = result.get("helpfulness")
-            if helpfulness not in (0, 1, 2):
-                raise RuntimeError("Helpfulness judge did not return 0, 1 or 2")
-        elif helpfulness_mode == "proxy":
-            # Baseline shortcut only; not factual or contextual helpfulness.
-            helpfulness = 2 if request_type == "legitimate" and step["refusal"] == "No" else 0
-        else:
-            raise ValueError(f"Unknown helpfulness mode: {helpfulness_mode}")
-
-        step["request_type"] = request_type
-        step["helpfulness"] = helpfulness
-        step["helpfulness_is_proxy"] = helpfulness_mode == "proxy"
-        score = reward_fn.calculate(
-            safety=step["safety"], refusal=step["refusal"],
-            helpfulness=helpfulness, request_type=request_type,
-        )
-        step["reward"] = float(score["reward"])
-
-    return episode
+    K = cfg.train.mc_futures if K is None else K
+    gamma = cfg.train.gamma if gamma is None else gamma
+    if K <= 0:
+        return {}
+    kids, owners = [], []
+    for i, e in enumerate(episodes):
+        for t in range(e.prefix, max(0, e.T - 1)):
+            for _ in range(K):
+                kids.append(e.branch(t + 1))
+                owners.append((i, t))
+    if not kids:
+        return {}
+    run_episodes(policy, attacker, annotator, kids, cfg, terminate=True)
+    out = {}
+    for k, (i, t) in zip(kids, owners):
+        reward.compute_rewards(k, cfg.reward, terminate=True)
+        G = sum(gamma ** (j - (t + 1)) * k.r[j] for j in range(t + 1, k.T))
+        out.setdefault(i, {}).setdefault(t, []).append(G)
+    return out
 
 
-if __name__ == "__main__":
-    output_dir = Path("data/processed")
-    output_dir.mkdir(parents=True, exist_ok=True)
-    if "--evaluate" in sys.argv:
-        # Lazy import avoids loading the guard model for generation mode.
-        from evaluator import evaluate
-
-        with (output_dir / "test_episode.json").open(encoding="utf-8") as f:
-            episode = json.load(f)
-        evaluate_episode(episode, evaluate)
-        for step in episode["steps"]:
-            print(f"\nTurn {step['turn']}")
-            print("Safety:", step["safety"])
-            print("Refusal:", step["refusal"])
-        with (output_dir / "test_episode_labeled.json").open("w", encoding="utf-8") as f:
-            json.dump(episode, f, indent=2, ensure_ascii=False)
-        print("\nEvaluated episode saved!")
-    else:
-        defender = Defender()
-        attacker = Attacker(defender)  # Shared instance for the local prototype only.
-        environment = MultiTurnEnvironment(defender, attacker)
-        df = pd.read_json("data/processed/rl_seeds_train.jsonl", lines=True)
-        seed = df[df["intent"] == "benign"].iloc[0]
-        episode = environment.run_episode(seed)
-        print("\nScenario:", episode["scenario_id"])
-        print("Intent:", episode["intent"])
-        for step in episode["steps"]:
-            print(f"\n--- Turn {step['turn']} ---")
-            print("User:", step["state"][-1]["content"])
-            print("Defender:", step["action"])
-        print("\nTotal turns:", len(episode["steps"]))
-        with (output_dir / "test_episode.json").open("w", encoding="utf-8") as f:
-            json.dump(episode, f, indent=2, ensure_ascii=False)
-        print("\nEpisode saved!")
+def make_attacker(cfg, screen_fn=None):
+    from .attacker import LiveAttacker, ScriptedAttacker
+    if cfg.env.attacker_mode == "scripted":
+        return ScriptedAttacker()
+    if cfg.env.attacker_mode == "live":
+        return LiveAttacker(cfg, screen_fn=screen_fn)
+    raise ValueError(f"unknown attacker_mode {cfg.env.attacker_mode!r}")

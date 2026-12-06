@@ -1,6 +1,16 @@
-torch
-transformers
-accelerate
-peft
-pandas
-datasets
+# Runtime and test dependencies of src/ (Python 3.10-3.12; Linux + NVIDIA GPU, macOS works without bitsandbytes).
+# Tested on the desktop (Python 3.12, NVIDIA driver 580 / CUDA 13): torch 2.15.0, transformers 5.26.0, peft 0.22.0,
+# accelerate 1.16.0, bitsandbytes 0.50.2, numpy 2.5.5, scipy 1.18.1, huggingface_hub 2.6.0, pytest 9.2.0.
+# Upper bounds stop before the next untested release; on Python 3.10 the resolver picks older numpy / scipy in range.
+# transformers >= 4.56 is required by src/models.py (from_pretrained(dtype=...)).
+# scripts/bench_setup.sh installs torch from the matching PyTorch index when the NVIDIA driver is older than CUDA 13
+# (or from TORCH_INDEX_URL). The legacy src/prepare_*.py scripts of main additionally need pandas and datasets.
+torch>=2.6,<2.16
+transformers>=4.56,<5.27
+peft>=0.17,<0.23
+accelerate>=1.0,<1.17
+bitsandbytes>=0.45,<0.51; sys_platform == "linux"
+numpy>=1.26,<2.6
+scipy>=1.11,<1.19
+huggingface_hub>=0.34,<2.7
+pytest>=8,<9.3

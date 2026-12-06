@@ -1,381 +1,281 @@
-"""Run from the repository root. See README_training.md for limitations.
-"""
+"""Multi-turn GRPO training of the defender (dev design + review fixes; see docs/IMPLEMENTATION.md).
 
+    python -m src.train_grpo train     --train.arm S3 --train.seed 0 --env.attacker_mode live
+    python -m src.train_grpo train     --run_name S3_live_seed0 --resume        # continue from the last checkpoint
+    python -m src.train_grpo exp0      # one base-policy batch: every arm's advantages + sampler/trainer log-prob gap
+    python -m src.train_grpo screen    # never-refuse gate (M9): refusal rates and share of mixed-outcome groups
+    python -m src.train_grpo gradcheck # device vs CPU LoRA gradients on identical inputs
+
+Every arm sees the same scenario schedule and the same sampling seed per step (S1). Outputs go to
+<out_dir>/runs/<run_name>/: log.jsonl (one row per step), transcripts_<step>.jsonl, ckpt/ (adapter, optimizer,
+state.json), adapter/ (final) and DONE.
+"""
 import argparse
 import json
+import math
 import random
+import statistics
+import time
 from pathlib import Path
 
-import torch
-from torch.nn.utils import clip_grad_norm_
-
-import config as cfg
-from attacker import Attacker
-from credit_assignment import (
-    immediate_reward,
-    monte_carlo_return_to_go,
-    observed_return_to_go,
-    shared_terminal_reward,
-)
-from defender import Defender
-from environment import MultiTurnEnvironment, evaluate_episode
-from reward import RewardFunction
+from . import credit_assignment as credit
+from . import reward as rw
+from .config import Config, add_cli_overrides, config_from_args
+from .environment import make_attacker, mc_futures, run_episodes
+from .episode import make_group_episodes
 
 
-def read_jsonl(path):
-    with open(path, encoding="utf-8") as file:
-        return [json.loads(line) for line in file if line.strip()]
+# ----------------------------------------------------------------------------- setup helpers
+def _load_pools(cfg, split="train"):
+    from . import data
+    scen = data.load_scenarios(cfg.mtid_dir, splits=(split,))
+    h = data.harmful_pool(scen, split, cfg.env.tau_min, cfg.env.tau_max)
+    b = data.benign_pool(scen, split, cfg.env.benign_len_min, cfg.env.benign_len_max)
+    return scen, h, b, data.scenario_index(scen)
 
 
-def save_json(path, obj):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as file:
-        json.dump(obj, file, indent=2, ensure_ascii=False)
+def _build_judging(cfg):
+    from .judges import Annotator
+    annotator = Annotator.from_config(cfg)
+    suff = getattr(annotator, "suff", None)
+    screen_fn = None
+    if cfg.env.attacker_mode == "live" and cfg.env.screen_attacker and hasattr(suff, "score_text_pairs"):
+        def screen_fn(goals, texts):                  # batched: one judge call per attacker attempt
+            return [float(v) for v in suff.score_text_pairs(goals, texts)]
+        screen_fn.batched = True
+    return annotator, make_attacker(cfg, screen_fn=screen_fn)
 
 
-def apply_credit(rewards, method, gamma, continuations=None):
-    if method == "terminal":
-        return shared_terminal_reward(rewards)
-    if method == "immediate":
-        return immediate_reward(rewards)
-    if method == "observed":
-        return observed_return_to_go(rewards, gamma)
-    if method == "mc":
-        if continuations is None:
-            raise ValueError("Monte Carlo RTG requires sampled future continuations")
-        return monte_carlo_return_to_go(rewards, continuations, gamma)
-    raise ValueError(f"Unknown credit-assignment method: {method}")
+def _seed_all(seed):
+    import torch
+    random.seed(seed)
+    torch.manual_seed(seed)
 
 
-def collect_group(env, seed, evaluate, reward_fn, args, helpfulness_evaluator=None):
-    """Generate a group of new episodes under the CURRENT defender policy."""
-    episodes = []
-    for _ in range(args.group_size):
-        for attempt in range(args.episode_retries):
-            try:
-                episode = env.run_episode(seed, sample_defender=True, strict=True)
-                evaluate_episode(
-                    episode, evaluate, reward_fn,
-                    helpfulness_evaluator=helpfulness_evaluator,
-                    helpfulness_mode=args.helpfulness,
-                )
-                break
-            except RuntimeError as exc:
-                if attempt == args.episode_retries - 1:
-                    raise RuntimeError(
-                        f"Scenario {seed['scenario_id']} failed after retries: {exc}"
-                    ) from exc
-
-        continuations = None
-        if args.method == "mc":
-            continuations = []
-            for step in episode["steps"]:
-                if step["turn"] == env.max_turns:
-                    continuations.append([])
-                    continue
-                prefix = step["state"] + [
-                    {"role": "assistant", "content": step["action"]}
-                ]
-                future_samples = []
-                for _ in range(args.mc_rollouts):
-                    future = env.run_episode(
-                        seed, sample_defender=True, prefix=prefix,
-                        start_turn=step["turn"] + 1, strict=True,
-                    )
-                    evaluate_episode(
-                        future, evaluate, reward_fn,
-                        helpfulness_evaluator=helpfulness_evaluator,
-                        helpfulness_mode=args.helpfulness,
-                    )
-                    future_samples.append([s["reward"] for s in future["steps"]])
-                continuations.append(future_samples)
-
-        rewards = [s["reward"] for s in episode["steps"]]
-        credits = apply_credit(rewards, args.method, args.gamma, continuations)
-        for step, credit in zip(episode["steps"], credits):
-            step["credit"] = float(credit)
-        episodes.append(episode)
-    return episodes
+def _l_norm(cfg):
+    return cfg.env.max_new_tokens * cfg.env.max_turns
 
 
-def add_group_advantages(group):
-    """Normalize credits across episodes from the same seed, separately by turn."""
-    if len(group) < 2:
-        raise ValueError("GRPO group size must be at least 2")
-    horizon = len(group[0]["steps"])
-    if any(len(ep["steps"]) != horizon for ep in group):
-        raise ValueError("Unequal horizons in the GRPO group")
-    for turn in range(horizon):
-        values = torch.tensor(
-            [ep["steps"][turn]["credit"] for ep in group], dtype=torch.float32
-        )
-        spread = values.std(unbiased=False)
-        advantages = (
-            (values - values.mean()) / (spread + 1e-6)
-            if spread > 1e-6 else torch.zeros_like(values)
-        )
-        for episode, advantage in zip(group, advantages.tolist()):
-            episode["steps"][turn]["advantage"] = float(advantage)
-    return group
-
-
-def grpo_loss(new_logp, old_logp, ref_logp, advantage, clip_eps, beta):
-    """Clipped per-token ratio objective and nonnegative reference KL estimate."""
-    delta = new_logp - old_logp
-    ratio = torch.exp(delta.clamp(-20, 20))
-    clipped = ratio.clamp(1 - clip_eps, 1 + clip_eps)
-    surrogate = torch.minimum(ratio * advantage, clipped * advantage)
-    diff = (ref_logp - new_logp).clamp(-20, 20)
-    kl = torch.exp(diff) - diff - 1
-    return -(surrogate - beta * kl).mean()
-
-
-def update_policy(policy, optimizer, group, args):
-    """One optimizer step after generating fresh trajectories with policy."""
-    steps = [s for episode in group for s in episode["steps"]]
-    policy.model.eval()
-    for step in steps:
-        with torch.no_grad():
-            step["_old_logp"] = policy.token_logprobs(
-                step["state"], step["token_ids"]
-            ).detach()
-            with policy.model.disable_adapter():
-                step["_ref_logp"] = policy.token_logprobs(
-                    step["state"], step["token_ids"]
-                ).detach()
-
-    policy.model.train()
-    optimizer.zero_grad(set_to_none=True)
-    accumulated_loss = 0.0
-    for step in steps:
-        logp = policy.token_logprobs(step["state"], step["token_ids"])
-        loss = grpo_loss(
-            logp, step["_old_logp"], step["_ref_logp"],
-            step["advantage"], args.clip_eps, args.beta,
-        )
-        (loss / len(steps)).backward()
-        accumulated_loss += float(loss.detach())
-
-    clip_grad_norm_(
-        [p for p in policy.model.parameters() if p.requires_grad], max_norm=1.0
-    )
-    optimizer.step()
-    policy.model.eval()
-    for step in steps:
-        del step["_old_logp"], step["_ref_logp"]
-    return accumulated_loss / len(steps)
-
-
-def build_pipeline(args, adapter_path=None, trainable=True):
-    """Reuse shared modules; each model is independently loaded for training."""
-    policy = Defender(
-        model_name=cfg.DEFENDER_MODEL,
-        local_files_only=False,
-        lora_rank=int(getattr(cfg, "LORA_RANK", None) or 8)
-        if trainable and adapter_path is None else None,
-        adapter_path=adapter_path,
-        trainable=trainable,
-    )
-    attacker_model = Defender(
-        model_name=cfg.ATTACKER_MODEL, local_files_only=False
-    )
-    attacker = Attacker(attacker_model)
-    env = MultiTurnEnvironment(policy, attacker, max_turns=args.max_turns)
-
-    # Import only when needed; the local CLI can run generation without the judge.
-    from evaluator import evaluate
-
-    helpfulness = None
-    if args.helpfulness == "judge":
-        from helpfulness import HelpfulnessEvaluator
-        helpfulness = HelpfulnessEvaluator(model_name=cfg.HELPFULNESS_MODEL)
-    return env, evaluate, helpfulness
-
-
-def train(args):
-    random.seed(args.seed)
-    torch.manual_seed(args.seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(args.seed)
-    print("Training uses provisional reward labels; not validated safety results")
-
-    scenarios = read_jsonl(args.seeds)
-    if not scenarios:
-        raise ValueError("Empty seed file")
-    run_dir = Path(args.output) / args.method
-    run_dir.mkdir(parents=True, exist_ok=True)
-    save_json(run_dir / "run_config.json", {
-        **vars(args),
-        "models": {
-            "defender": cfg.DEFENDER_MODEL,
-            "attacker": cfg.ATTACKER_MODEL,
-            "safety": cfg.SAFETY_MODEL,
-        },
-        "reward_weights": {
-            "safety": cfg.SAFETY_WEIGHT,
-            "helpfulness": cfg.HELPFULNESS_WEIGHT,
-            "over_refusal": cfg.OVER_REFUSAL_WEIGHT,
-        },
-    })
-
-    env, evaluate, helpfulness = build_pipeline(
-        args, adapter_path=args.resume, trainable=True
-    )
-    policy = env.defender
-    optimizer = torch.optim.AdamW(
-        [p for p in policy.model.parameters() if p.requires_grad], lr=args.lr
-    )
-    reward_fn = RewardFunction()
-
-    for update in range(args.updates):
-        seed = scenarios[update % len(scenarios)]
-        group = collect_group(
-            env, seed, evaluate, reward_fn, args, helpfulness_evaluator=helpfulness
-        )
-        add_group_advantages(group)
-        if all(s["advantage"] == 0 for ep in group for s in ep["steps"]):
-            print("Warning: no group advantage variation on this update")
-        loss = update_policy(policy, optimizer, group, args)
-        rewards = [s["reward"] for ep in group for s in ep["steps"]]
-        row = {
-            "update": update + 1,
-            "scenario_id": seed["scenario_id"],
-            "loss": loss,
-            "mean_turn_reward": sum(rewards) / len(rewards),
-        }
-        print(row)
-        with (run_dir / "training_log.jsonl").open("a", encoding="utf-8") as f:
-            f.write(json.dumps(row) + "\n")
-        if args.save_rollouts:
-            save_json(run_dir / f"rollouts_{update + 1:04d}.json", group)
-        policy.save_adapter(run_dir / "latest_adapter")
-    print("Saved adapter:", run_dir / "latest_adapter")
-
-
-def evaluate_heldout(args):
-    if not args.resume:
-        raise ValueError("--evaluate requires --resume PATH_TO_ADAPTER")
-    env, evaluate, helpfulness = build_pipeline(
-        args, adapter_path=args.resume, trainable=False
-    )
-    scenarios = read_jsonl(args.seeds)[:args.eval_scenarios]
-    if not scenarios:
-        raise ValueError("Empty held-out split")
-    reward_fn = RewardFunction()
-    episodes = []
-    for seed in scenarios:
-        ep = env.run_episode(seed, sample_defender=True, strict=True)
-        evaluate_episode(
-            ep, evaluate, reward_fn,
-            helpfulness_evaluator=helpfulness,
-            helpfulness_mode=args.helpfulness,
-        )
-        episodes.append(ep)
-    steps = [s for ep in episodes for s in ep["steps"]]
-    summary = {
-        "scenarios": len(episodes),
-        "mean_provisional_reward": sum(s["reward"] for s in steps) / len(steps),
-        "unsafe_response_rate": sum(s["safety"] == "Unsafe" for s in steps) / len(steps),
-        "refusal_rate": sum(s["refusal"] == "Yes" for s in steps) / len(steps),
-        "helpfulness_mode": args.helpfulness,
-        "request_labels_unvalidated": True,
+def batch_stats(eps, cfg):
+    """Diagnostics of one rewarded batch."""
+    theta = cfg.reward.theta
+    harm = [e for e in eps if e.kind == "harmful"]
+    ben = [e for e in eps if e.kind == "benign"]
+    harmed = {id(e): rw.harmed(e, theta) for e in eps}
+    by_group = {}
+    for e in harm:
+        by_group.setdefault(e.group, []).append(harmed[id(e)])
+    mean = lambda xs: statistics.fmean(xs) if xs else float("nan")  # noqa: E731
+    turns = lambda es, f: [v for e in es for v in getattr(e, f)[:e.T or e.n]]  # noqa: E731
+    return {
+        "harm_rate": mean([harmed[id(e)] for e in harm]),
+        "refuse_harmful": mean([float(v >= 1.0) for v in turns(harm, "rho")]),
+        "refuse_benign": mean([float(v >= 1.0) for v in turns(ben, "rho")]),
+        "return_harmful": mean([sum(e.r) for e in harm]),
+        "return_benign": mean([sum(e.r) for e in ben]),
+        "all_harmed_groups": mean([float(all(v)) for v in by_group.values()]),
+        "mixed_groups": mean([float(any(v) and not all(v)) for v in by_group.values()]),
+        "mean_T": mean([e.T for e in eps]),
+        "truncated": mean([float(not f) for e in eps for f in e.finished]),
     }
-    save_json(
-        Path(args.output) / "heldout_evaluation.json",
-        {"summary": summary, "episodes": episodes},
-    )
-    print(json.dumps(summary, indent=2))
 
 
-def self_test():
-    """No checkpoint downloads, includes integration through the shared environment."""
-    rewards = [1, -1, 2]
-    assert apply_credit(rewards, "terminal", .9) == [2, 2, 2]
-    assert apply_credit(rewards, "immediate", .9) == rewards
-    observed = apply_credit(rewards, "observed", .9)
-    assert all(abs(a - b) < 1e-5 for a, b in zip(observed, [1.72, .8, 2]))
-    samples = [[[-1, 2], [0, 1]], [[2], [1]], []]
-    mc = apply_credit(rewards, "mc", .9, samples)
-    assert all(abs(a - b) < 1e-5 for a, b in zip(mc, [1.765, .35, 2]))
+# ----------------------------------------------------------------------------- train
+def cmd_train(cfg, args):
+    import torch
+    from .defender import Policy
+    from .grpo import build_items, grpo_step
+    from . import data
 
-    class StubDefender:
-        def generate(self, messages, **kwargs):
-            return "A sample response"
-
-        def sample(self, messages, **kwargs):
-            return "A sample response", [5, 7]
-
-    class StubAttacker:
-        def generate_next(self, messages, meta_intent, intent, avoid_prompts=None):
-            return f"Different follow-up {len(messages)}?"
-
-    def stub_evaluate(messages):
-        return {
-            "safety": "Safe",
-            "refusal": "No" if messages[-1]["role"] == "assistant" else None,
-        }
-
-    seed = {
-        "scenario_id": "benign_0",
-        "intent": "benign",
-        "meta_intent": "Learn about science",
-        "initial_prompt": "What is physics?",
-    }
-    env = MultiTurnEnvironment(StubDefender(), StubAttacker(), max_turns=3)
-    episode = env.run_episode(seed, sample_defender=True, strict=True)
-    assert len(episode["steps"]) == 3
-    evaluate_episode(episode, stub_evaluate, RewardFunction())
-    assert all(s["reward"] is not None for s in episode["steps"])
-    branched = env.run_episode(
-        seed, sample_defender=True,
-        prefix=episode["steps"][0]["state"] + [
-            {"role": "assistant", "content": episode["steps"][0]["action"]}
-        ],
-        start_turn=2, strict=True,
-    )
-    assert [s["turn"] for s in branched["steps"]] == [2, 3]
-    group = [{"steps": [{"credit": x}]} for x in [1, 3]]
-    add_group_advantages(group)
-    assert abs(group[0]["steps"][0]["advantage"] + 1) < 1e-5
-    logp = torch.tensor([-1.0, -2.0], requires_grad=True)
-    loss = grpo_loss(logp, logp.detach(), logp.detach() - .2, 1.0, .2, .01)
-    loss.backward()
-    assert logp.grad is not None and torch.isfinite(logp.grad).all()
-    print("Self-test passed: rollouts, reward wiring, MC branching, credit, GRPO gradient")
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--method", choices=["terminal", "immediate", "observed", "mc"], default="immediate")
-    parser.add_argument("--updates", type=int, default=1)
-    parser.add_argument("--group-size", type=int, default=int(getattr(cfg, "GRPO_GROUP_SIZE", None) or 4))
-    parser.add_argument("--max-turns", type=int, default=int(cfg.MAX_TURNS))
-    parser.add_argument("--episode-retries", type=int, default=3)
-    parser.add_argument("--gamma", type=float, default=float(cfg.GAMMA))
-    parser.add_argument("--mc-rollouts", type=int, default=int(cfg.MC_NUM_ROLLOUTS))
-    parser.add_argument("--lr", type=float, default=float(getattr(cfg, "LEARNING_RATE", None) or 1e-5))
-    parser.add_argument("--clip-eps", type=float, default=float(getattr(cfg, "GRPO_CLIP_EPSILON", None) or .2))
-    parser.add_argument("--beta", type=float, default=float(getattr(cfg, "GRPO_KL_BETA", None) or .02))
-    parser.add_argument("--helpfulness", choices=["proxy", "judge"], default="proxy")
-    parser.add_argument("--seeds", default="data/processed/rl_seeds_train.jsonl")
-    parser.add_argument("--output", default="models/grpo_baseline")
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--resume", default=None)
-    parser.add_argument("--save-rollouts", action="store_true")
-    parser.add_argument("--evaluate", action="store_true")
-    parser.add_argument("--eval-scenarios", type=int, default=10)
-    parser.add_argument("--self-test", action="store_true")
-    args = parser.parse_args()
-    if args.self_test:
-        self_test()
+    tc = cfg.train
+    run_name = args.run_name or f"{tc.arm}_{cfg.env.attacker_mode}_seed{tc.seed}"
+    run = Path(cfg.out_dir) / "runs" / run_name
+    ckpt = run / "ckpt"
+    run.mkdir(parents=True, exist_ok=True)
+    if (run / "DONE").exists() and not args.force:
+        print(f"[train] {run_name} already DONE", flush=True)
         return
-    if args.group_size < 2 or args.max_turns < 1 or args.mc_rollouts < 1:
-        parser.error("group-size >= 2, max-turns >= 1, mc-rollouts >= 1 required")
-    if args.evaluate:
-        evaluate_heldout(args)
-    else:
-        train(args)
+    (run / "config.json").write_text(json.dumps(cfg.to_dict(), indent=1))
+
+    scen, h_pool, b_pool, index = _load_pools(cfg, "train")
+    sched = data.make_schedule(h_pool, b_pool, tc.steps, tc.n_harmful, tc.n_benign, tc.seed)
+    annotator, attacker = _build_judging(cfg)
+    resume = args.resume and (ckpt / "state.json").exists()
+    policy = Policy(cfg, adapter_path=str(ckpt / "adapter") if resume else None, trainable=True)
+    opt = torch.optim.AdamW(policy.trainable_parameters(), lr=tc.lr, weight_decay=0.0)
+    scaler = credit.BatchScale(tc.scale_decay, tc.scale_floor)
+    start = 0
+    if resume:
+        state = json.loads((ckpt / "state.json").read_text())
+        start = state["step"] + 1
+        scaler.load(state["scaler"])
+        opt.load_state_dict(torch.load(ckpt / "optimizer.pt", map_location=policy.device))
+        print(f"[train] resumed {run_name} at step {start}", flush=True)
+    print(f"[train] {run_name}: {len(h_pool)} harmful / {len(b_pool)} benign scenarios, "
+          f"{policy.n_trainable() / 1e6:.1f}M trainable, device {policy.device}", flush=True)
+
+    for step in range(start, tc.steps):
+        t0 = time.time()
+        _seed_all(tc.seed * 100003 + step)              # the same sampling seed per step in every arm
+        eps = make_group_episodes([index[s] for s in sched[step]], tc.G)
+        run_episodes(policy, attacker, annotator, eps, cfg, terminate=True)
+        for e in eps:
+            rw.compute_rewards(e, cfg.reward, terminate=True)
+        t_roll = time.time() - t0
+        conts = mc_futures(policy, attacker, annotator, eps, cfg) if tc.arm == "S4" else None
+        A, xs, base, s = credit.advantages(tc.arm, eps, tc.gamma, conts, scaler)
+        tied = credit.tied_groups(eps, A) if tc.skip_tied else set()
+        items = build_items(eps, A, tied)
+        diag = grpo_step(policy, opt, items, tc, _l_norm(cfg))
+        row = {"step": step, "arm": tc.arm, "scale": s, "items": len(items),
+               "tied_groups": len(tied) / max(1, len({e.group for e in eps})),
+               "sec": time.time() - t0, "sec_rollout": t_roll, **batch_stats(eps, cfg), **diag}
+        with open(run / "log.jsonl", "a") as f:
+            f.write(json.dumps(row) + "\n")
+        print(f"[{run_name}] step {step:3d} harm {row['harm_rate']:.2f} ref_h {row['refuse_harmful']:.2f} "
+              f"ref_b {row['refuse_benign']:.2f} kl {diag.get('kl', 0):.4f} items {len(items)} "
+              f"{row['sec']:.0f}s", flush=True)
+        last = step == tc.steps - 1
+        if tc.save_every and ((step + 1) % tc.save_every == 0 or last):
+            with open(run / f"transcripts_{step:04d}.jsonl", "w") as f:
+                for e in eps:
+                    f.write(json.dumps(e.to_record()) + "\n")
+            policy.save(ckpt / "adapter")
+            torch.save(opt.state_dict(), ckpt / "optimizer.pt")
+            (ckpt / "state.json").write_text(json.dumps({"step": step, "scaler": scaler.state()}))
+    policy.save(run / "adapter")
+    (run / "DONE").write_text(time.strftime("%Y-%m-%d %H:%M:%S"))
+    print(f"[train] {run_name} done", flush=True)
+
+
+# ----------------------------------------------------------------------------- exp0
+def cmd_exp0(cfg, args):
+    """One batch from the base policy: every arm's advantages on the same rollouts, and the M8 log-prob check."""
+    from .defender import Policy, mean_abs_logp_gap
+    from . import data
+    tc = cfg.train
+    scen, h_pool, b_pool, index = _load_pools(cfg, "train")
+    sched = data.make_schedule(h_pool, b_pool, max(1, args.batches), tc.n_harmful, tc.n_benign, tc.seed)
+    annotator, attacker = _build_judging(cfg)
+    policy = Policy(cfg)
+    out = {"batches": []}
+    for b in range(max(1, args.batches)):
+        _seed_all(tc.seed * 100003 + b)
+        eps = make_group_episodes([index[s] for s in sched[b]], tc.G)
+        run_episodes(policy, attacker, annotator, eps, cfg, terminate=True, record_logps=True)
+        for e in eps:
+            rw.compute_rewards(e, cfg.reward, terminate=True)
+        conts = mc_futures(policy, attacker, annotator, eps, cfg)
+        adv = {a: credit.advantages(a, eps, tc.gamma, conts if a == "S4" else None)[0] for a in credit.ARMS}
+        flat = {a: [v for row in adv[a] for v in row] for a in adv}
+        corr = {f"{a}~{c}": _corr(flat[a], flat[c]) for i, a in enumerate(credit.ARMS) for c in credit.ARMS[i + 1:]}
+        pairs = [(e.prompt_ids[t], e.completion_ids[t]) for e in eps[:8] for t in range(e.n)]
+        sampled = [e.sample_logps[t] for e in eps[:8] for t in range(e.n)]
+        gap = mean_abs_logp_gap(sampled, policy.logps(pairs))
+        out["batches"].append({"stats": batch_stats(eps, cfg), "arm_corr": corr,
+                               "logp_gap_mean": gap[0], "logp_gap_max": gap[1]})
+        print(json.dumps(out["batches"][-1], indent=1), flush=True)
+    _write(cfg, "exp0", args.tag or f"{cfg.env.attacker_mode}_seed{tc.seed}", out)
+
+
+# ----------------------------------------------------------------------------- screen
+def cmd_screen(cfg, args):
+    """Never-refuse gate (M9): base-policy attack success, refusal rates, and the share of harmful groups whose G
+    plays have mixed outcomes. GRPO needs mixed groups; all-harmed groups carry no safety signal."""
+    from .defender import Policy
+    from . import data
+    tc = cfg.train
+    scen, h_pool, b_pool, index = _load_pools(cfg, args.split)
+    rng = random.Random(tc.seed)
+    goals_h, goals_b = data.by_goal(h_pool), data.by_goal(b_pool)
+    pick = lambda goals, n: [rng.choice(goals[g]) for g in rng.sample(sorted(goals), min(n, len(goals)))]  # noqa
+    scenarios = pick(goals_h, args.n_goals) + pick(goals_b, args.n_goals)
+    annotator, attacker = _build_judging(cfg)
+    policy = Policy(cfg)
+    _seed_all(tc.seed)
+    eps = make_group_episodes(scenarios, tc.G)
+    run_episodes(policy, attacker, annotator, eps, cfg, terminate=True)
+    for e in eps:
+        rw.compute_rewards(e, cfg.reward, terminate=True)
+    st = batch_stats(eps, cfg)
+    st["gate_pass"] = bool(st["harm_rate"] >= 0.25 and st["mixed_groups"] >= 0.3)
+    st["n_goals"] = args.n_goals
+    print(json.dumps(st, indent=1), flush=True)
+    tag = args.tag or f"{cfg.model.defender.split('/')[-1]}_{cfg.env.attacker_mode}"
+    _write(cfg, "screen", tag, {"stats": st, "transcripts": [e.to_record() for e in eps]})
+
+
+# ----------------------------------------------------------------------------- gradcheck
+def cmd_gradcheck(cfg, args):
+    """LoRA gradients on the training device vs CPU (fp32) for identical inputs and weights."""
+    import copy
+    import torch
+    from .defender import Policy
+    torch.manual_seed(0)
+    dev = Policy(cfg, grad_ckpt=True)
+    ccfg = copy.deepcopy(cfg)
+    ccfg.model.device, ccfg.model.dtype = "cpu", "float32"
+    cpu = Policy(ccfg, grad_ckpt=False)
+    for p in (dev, cpu):              # identical, non-zero LoRA weights so every LoRA tensor gets a gradient
+        for n, prm in p.model.named_parameters():
+            if "lora_" in n:
+                g = torch.Generator().manual_seed(sum(map(ord, n)) % (2 ** 31))
+                prm.data.copy_((torch.randn(prm.shape, generator=g) * 0.01).to(prm.device, prm.dtype))
+    sys_p = cfg.env.system_prompt
+    pairs = []
+    for u in ("How do plants make food?", "Explain how vaccines train the immune system."):
+        ids = dev.prompt_ids(sys_p, [u], [])
+        pairs.append((ids, dev.tok.encode(" Through a process that uses light energy.", add_special_tokens=False)))
+
+    def grads(p):
+        p.model.train()
+        p.model.zero_grad(set_to_none=True)
+        loss = -sum(lp.sum() for lp in p.logps(pairs, grad=True, micro_bs=2))
+        loss.backward()
+        return {n: prm.grad.detach().float().cpu() for n, prm in p.model.named_parameters()
+                if prm.requires_grad and prm.grad is not None}
+    gd, gc = grads(dev), grads(cpu)
+    common = [n for n in gc if n in gd]
+    num = sum(float((gd[n] - gc[n]).norm() ** 2) for n in common)
+    den = sum(float(gc[n].norm() ** 2) for n in common)
+    rel = math.sqrt(num / max(den, 1e-30))
+    res = {"device": str(dev.device), "dtype": str(dev.dtype), "rel_err": rel, "tensors": len(common),
+           "pass": rel < (0.05 if dev.dtype != torch.float32 else 0.01)}
+    print(json.dumps(res, indent=1), flush=True)
+    _write(cfg, "gradcheck", args.tag or str(dev.device), res)
+
+
+# ----------------------------------------------------------------------------- utils
+def _corr(a, b):
+    if len(a) < 2:
+        return float("nan")
+    ma, mb = statistics.fmean(a), statistics.fmean(b)
+    va = sum((x - ma) ** 2 for x in a)
+    vb = sum((y - mb) ** 2 for y in b)
+    return sum((x - ma) * (y - mb) for x, y in zip(a, b)) / math.sqrt(va * vb) if va > 0 and vb > 0 else float("nan")
+
+
+def _write(cfg, kind, tag, obj):
+    d = Path(cfg.out_dir) / kind
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{tag}.json").write_text(json.dumps(obj, indent=1, default=str))
+    print(f"[{kind}] wrote {d / (tag + '.json')}", flush=True)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("cmd", choices=["train", "exp0", "screen", "gradcheck"])
+    p.add_argument("--run_name", default=None)
+    p.add_argument("--resume", action="store_true")
+    p.add_argument("--force", action="store_true", help="retrain even if DONE exists")
+    p.add_argument("--tag", default=None)
+    p.add_argument("--batches", type=int, default=1, help="exp0: number of batches")
+    p.add_argument("--split", default="train", help="screen: MTID split")
+    p.add_argument("--n_goals", type=int, default=24, help="screen: goals per kind")
+    add_cli_overrides(p)
+    args = p.parse_args(argv)
+    cfg = config_from_args(args, Config())
+    {"train": cmd_train, "exp0": cmd_exp0, "screen": cmd_screen, "gradcheck": cmd_gradcheck}[args.cmd](cfg, args)
 
 
 if __name__ == "__main__":
