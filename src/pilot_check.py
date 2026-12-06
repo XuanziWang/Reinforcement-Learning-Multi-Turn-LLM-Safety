@@ -1,0 +1,108 @@
+"""Sanity check of a pilot run before the full run starts.
+
+    python -m src.pilot_check --dir outputs/pilot05 --seed 0
+
+Checks that every arm finished all its steps with finite statistics and a KL far from blow-up, and that the evaluation
+report has graded dialogues for the base model and every arm in every setting. Prints a summary table, writes it to
+<dir>/pilot_check_seed<seed>.json, and exits 1 if anything is wrong. The bench queues create <dir>/PILOT_OK only when
+this passes, and every job of the full run waits for that marker.
+"""
+import argparse
+import json
+import math
+import statistics
+import sys
+from pathlib import Path
+
+ARMS = ("S1", "S2", "S3", "S4")
+FINITE = ("harm_rate", "refuse_harmful", "refuse_benign", "return_harmful", "return_benign", "kl", "loss")
+UPDATE_KEYS = ("kl", "loss")      # absent when a step had no trainable items (every group tied)
+
+
+def _rows(path):
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def check_runs(d, seed, max_kl):
+    problems, summary = [], {}
+    for arm in ARMS:
+        run = d / "runs" / f"{arm}_live_seed{seed}"
+        rows = _rows(run / "log.jsonl")
+        if not (run / "DONE").exists():
+            problems.append(f"{arm}: run not DONE ({run})")
+        if not rows:
+            problems.append(f"{arm}: no training log rows")
+            continue
+        cfg = json.loads((run / "config.json").read_text()) if (run / "config.json").exists() else {}
+        want = cfg.get("train", {}).get("steps")
+        steps = {r.get("step") for r in rows}
+        if want and len(steps) < want:
+            problems.append(f"{arm}: {len(steps)} of {want} steps logged")
+        for r in rows:
+            for k in FINITE:
+                v = r.get(k)
+                if k in UPDATE_KEYS and v is None and r.get("items", 1) == 0:
+                    continue
+                if not isinstance(v, (int, float)) or not math.isfinite(v):
+                    problems.append(f"{arm} step {r.get('step')}: {k} = {v!r}")
+        kls = [r["kl"] for r in rows if isinstance(r.get("kl"), (int, float)) and math.isfinite(r["kl"])]
+        if kls and max(kls) > max_kl:
+            problems.append(f"{arm}: max KL {max(kls):.3f} > {max_kl}")
+        first, last = rows[0], rows[-1]
+        summary[arm] = {"steps": len(steps), "sec_per_step": round(statistics.fmean(r.get("sec", 0.0) for r in rows), 1)}
+        for k in ("harm_rate", "refuse_harmful", "refuse_benign", "kl"):
+            summary[arm][k] = [first.get(k), last.get(k)]
+    return problems, summary
+
+
+def check_report(d, seed, min_methods):
+    path = d / "eval" / f"report_seed{seed}" / "report.json"
+    if not path.exists():
+        return [f"no evaluation report at {path}"], {}
+    rep = json.loads(path.read_text())
+    problems, summary = [], {}
+    settings = rep.get("settings", {})
+    if not settings:
+        problems.append("report has no settings")
+    for name, sec in settings.items():
+        methods = sec.get("methods", {})
+        summary[name] = {m: {"n_harmful": s.get("n_harmful"), "ungraded": s.get("n_ungraded_harmful")}
+                         for m, s in methods.items()}
+        if len(methods) < min_methods:
+            problems.append(f"{name}: {len(methods)} methods in the report, expected at least {min_methods}")
+        for m, s in methods.items():
+            n, ung = s.get("n_harmful") or 0, s.get("n_ungraded_harmful") or 0
+            if n == 0:
+                problems.append(f"{name}/{m}: no harmful dialogues")
+            elif ung >= n:
+                problems.append(f"{name}/{m}: none of {n} harmful dialogues has a complete grade")
+    return problems, summary
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--dir", required=True, help="pilot output directory (its --out_dir)")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--max_kl", type=float, default=1.0, help="per-token k3 KL above this counts as a blow-up")
+    p.add_argument("--min_methods", type=int, default=5, help="base + four arms (the warm start is optional)")
+    args = p.parse_args(argv)
+    d = Path(args.dir)
+    rp, rs = check_runs(d, args.seed, args.max_kl)
+    ep, es = check_report(d, args.seed, args.min_methods)
+    problems = rp + ep
+    out = {"ok": not problems, "problems": problems, "runs": rs, "report": es}
+    (d / f"pilot_check_seed{args.seed}.json").write_text(json.dumps(out, indent=1))
+    for arm, s in rs.items():
+        print(f"[pilot_check] {arm}: {s}", flush=True)
+    for name, ms in es.items():
+        print(f"[pilot_check] report {name}: {ms}", flush=True)
+    for msg in problems:
+        print(f"[pilot_check] PROBLEM: {msg}", flush=True)
+    print(f"[pilot_check] {'OK' if not problems else f'{len(problems)} problem(s)'}", flush=True)
+    return 0 if not problems else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
