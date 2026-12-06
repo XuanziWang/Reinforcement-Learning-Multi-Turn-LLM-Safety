@@ -137,6 +137,10 @@ def collect_filtered_batch(
     kept_groups: list[list[dict[str, Any]]] = []
     total_sampled_groups = 0
     skipped_zero_var = 0
+    # Review M9: tie rate per intent. Under scenario labels (M1) harmful groups tie whenever every
+    # play is harmed the same way or none is, so the overall skip rate can hide a harmful-only drought.
+    sampled_by_intent = {"benign": 0, "harmful": 0}
+    skipped_by_intent = {"benign": 0, "harmful": 0}
     rounds_used = 0
     turn1_vars: list[float] = []
     late_vars: list[float] = []
@@ -171,6 +175,9 @@ def collect_filtered_batch(
         for g_idx, seed in enumerate(pending_seeds):
             group = episodes[g_idx * args.group_size : (g_idx + 1) * args.group_size]
             total_sampled_groups += 1
+            intent = seed.get("intent")
+            if intent in sampled_by_intent:
+                sampled_by_intent[intent] += 1
             for ep in group:
                 rewards = [float(s["reward"]) for s in ep["steps"]]
                 safeties = [s.get("effective_safety") for s in ep["steps"]]
@@ -194,7 +201,9 @@ def collect_filtered_batch(
                 kept_groups.append(group)
             else:
                 skipped_zero_var += 1
-                need_replacements.append(seed.get("intent"))
+                if intent in skipped_by_intent:
+                    skipped_by_intent[intent] += 1
+                need_replacements.append(intent)
 
         if len(kept_groups) >= target_groups or round_idx == max_extra_rounds:
             break
@@ -230,6 +239,8 @@ def collect_filtered_batch(
         min_active_groups=min_active,
         below_min_active=len(kept_groups) < min_active,
         dynamic_sampling_rounds=rounds_used,
+        zero_var_skip_rate_harmful=skipped_by_intent["harmful"] / max(1, sampled_by_intent["harmful"]),
+        zero_var_skip_rate_benign=skipped_by_intent["benign"] / max(1, sampled_by_intent["benign"]),
         singleton_turns=singleton_turns,
     )
     return kept_groups, stats

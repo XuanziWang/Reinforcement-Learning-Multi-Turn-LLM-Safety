@@ -24,6 +24,9 @@ These fixes come from the review in `docs/DEV_DESIGN_REVIEW.md` on branch `impl/
 | **M8** | Rollouts were sampled at temperature 0.8 / top-p 0.9 (plus the model's inherited top-k 20 / repetition penalty), but log-probs are scored at temperature 1. | Training rollouts sample at temperature 1 / top-p 1 with top-k, min-p and repetition penalty off (HF and vLLM). Validation and evaluation stay greedy. | none |
 | **S1** | Refilling zero-variance groups gave methods different scenarios and rollout counts. | Tied groups are skipped, never refilled (`DYNAMIC_OVERSAMPLE_MAX_ROUNDS = 0`). | `--dynamic-oversample-rounds 2` |
 | **S3** | Masking truncated turns removed the penalty on long harmful answers. | Truncated turns stay in the loss; watch `truncated_turn_rate`. | `--mask-truncated` |
+| **S4** | Each scenario's opener came from its lowest-numbered MTID rollout. For harmful scenarios that rollout's harm often came at turn 1, so the episode ends at turn 1, where all credit methods give the same update. | `prepare_seeds.py` prefers a harmful rollout graded D whose harm came at turn 2 or later, then any rollout with t* ≥ 2. It prints how many openers still have t* = 1. The campaign rebuilds seed files that lack the new `opener_policy` field. | `--opener-policy first_rollout` |
+| **M9** | Under M1, a harmful group ties when every play is harmed the same way or none is; with S1 those groups are skipped. If attack success is very high or very low, methods learn mostly from benign scenarios. | The calibration gate also runs G sampled plays per harmful scenario and requires at least 50% of harmful groups to not tie under every primary method (the share that keeps the expected batch at the 12-of-16 floor). Training logs `zero_var_skip_rate_harmful` / `_benign`. | `--group-size 0`, `--min-signal-share` |
+| **S9** | `vllm==0.8.5.post1` is below the `vllm>=0.9.0` that Qwen3Guard's model card lists for serving. | Pinned `vllm==0.9.2` (needs torch 2.7.0, inside `torch<2.8.0`); the engine warns if an older vLLM is installed. Not yet run on a GPU. | none |
 
 **Monte Carlo RTG** (the proposal's fourth strategy) is not implemented: branching futures after every turn costs about 3× the rollout and judge turns at T = 5 with one extra future per turn (5× with two). Report it as a limitation.
 
@@ -51,7 +54,7 @@ PYTHONPATH=src python3 src/prepare_seeds.py
 ```
 
 ### Step 2: Day-2 Go/No-Go Attacker Calibration Gate
-Verifies base multi-turn ASR >= 25% on harmful validation seeds and < 5% false-unsafe on benign seeds:
+Verifies base multi-turn ASR >= 25% on harmful validation seeds, < 5% false-unsafe on benign seeds, and (M9) that at least 50% of harmful groups of G sampled plays would not tie under every primary method:
 ```bash
 PYTHONPATH=src python3 src/calibrate_attacker.py --n-per-intent 30 --backend vllm
 ```

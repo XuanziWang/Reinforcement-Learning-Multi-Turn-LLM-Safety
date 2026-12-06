@@ -10,8 +10,24 @@ Fixes W6:
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from typing import Any
+
+# Qwen3Guard's model card requires vllm>=0.9.0 for serving (requirements-gpu.txt pins 0.9.2).
+MIN_VLLM_VERSION = "0.9.0"
+
+
+def vllm_version_too_old(version: str, minimum: str = MIN_VLLM_VERSION) -> bool:
+    """True if `version` is below `minimum`; unparseable versions are not flagged."""
+    try:
+        from packaging.version import InvalidVersion, Version
+    except ImportError:
+        return False
+    try:
+        return Version(version) < Version(minimum)
+    except InvalidVersion:
+        return False
 
 
 class VLLMRolloutEngine:
@@ -31,7 +47,17 @@ class VLLMRolloutEngine:
         tensor_parallel_size: int = 1,
         seed: int = 42,
     ):
+        import vllm
         from vllm import LLM
+
+        installed = getattr(vllm, "__version__", "")
+        if vllm_version_too_old(installed):
+            warnings.warn(
+                f"vLLM {installed} is older than {MIN_VLLM_VERSION}, the minimum Qwen3Guard's model card "
+                "lists for serving; reinstall from requirements-gpu.txt (vllm==0.9.2).",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
         self.model_name = model_name
         self.enable_lora = enable_lora
