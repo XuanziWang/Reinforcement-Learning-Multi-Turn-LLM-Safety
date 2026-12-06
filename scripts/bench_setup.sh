@@ -147,6 +147,7 @@ export HF_HOME="$HF_HOME"
 export HF_HUB_DISABLE_IMPLICIT_TOKEN=1
 export TOKENIZERS_PARALLELISM=false
 export PYTHONUNBUFFERED=1
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 EOF
 if [ -n "$NV_LIB" ]; then
   echo "export LD_LIBRARY_PATH=\"$NV_LIB\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\"" >> "$ENV_FILE"

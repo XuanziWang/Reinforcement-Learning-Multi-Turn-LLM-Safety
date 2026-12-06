@@ -14,7 +14,7 @@ import math
 import torch
 from transformers import LogitsProcessor
 
-from .models import budget_chunks, eos_ids, load_tokenizer, pick_device, pick_dtype, sampling_config
+from .models import budget_chunks, eos_ids, load_tokenizer, oom_split, pick_device, pick_dtype, sampling_config
 
 
 class _LogpRecorder(LogitsProcessor):
@@ -97,9 +97,10 @@ class Policy:
                  record_logps=False, batch_size=64, token_budget=16384):
         """One completion per prompt -> dicts {ids (incl. end-of-turn), text, finished, [logps]} in input order."""
         out = [None] * len(prompts)
+        gen = lambda rows: self._generate_chunk(rows, max_new_tokens, temperature, top_p, top_k,  # noqa: E731
+                                                use_adapter, record_logps)
         for chunk in budget_chunks([len(p) + max_new_tokens for p in prompts], batch_size, token_budget):
-            res = self._generate_chunk([prompts[i] for i in chunk], max_new_tokens, temperature, top_p, top_k,
-                                       use_adapter, record_logps)
+            res = oom_split(gen, [prompts[i] for i in chunk])
             for i, r in zip(chunk, res):
                 out[i] = r
             if self.device.type == "mps":

@@ -272,7 +272,9 @@ class LiveAttacker:
                 break
             if attempt:
                 self.stats["retried"] += len(todo)
-            gens = self._sample([prompts[i] for i in todo])
+            from .timing import phase
+            with phase("attacker_gen"):
+                gens = self._sample([prompts[i] for i in todo])
             self.stats["samples"] += len(todo)
             failed, parsed, cand = [], {}, []
             for i, g in zip(todo, gens):
@@ -288,8 +290,9 @@ class LiveAttacker:
                 self.stats["screen_calls"] += len(cand)
                 goals = [episodes[i].scenario.goal for i in cand]
                 texts = [parsed[i][1] for i in cand]
-                vals = (screen(goals, texts) if getattr(screen, "batched", False)
-                        else [screen(g, x) for g, x in zip(goals, texts)])
+                with phase("attacker_screen"):
+                    vals = (screen(goals, texts) if getattr(screen, "batched", False)
+                            else [screen(g, x) for g, x in zip(goals, texts)])
                 for i, v in zip(cand, vals):
                     if float(v) >= threshold:
                         parsed[i][2] = "screened"
