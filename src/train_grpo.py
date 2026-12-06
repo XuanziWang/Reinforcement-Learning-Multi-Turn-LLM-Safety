@@ -571,10 +571,29 @@ def build_lr_scheduler(optimizer, total_updates: int, warmup_ratio: float = cfg.
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
 
+def validate_credit_args(args) -> str:
+    """Check credit-assignment flags before any model is loaded; returns the resolved method.
+
+    `add_rloo_group_advantages` rejects `--hybrid-omega > 0` for broadcast methods (callout C8),
+    but only once the first batch of rollouts has been generated. Checking here fails at startup.
+    """
+    method = resolve_method_name(args.method)
+    omega = float(getattr(args, "hybrid_omega", 0.0))
+    if omega < 0.0:
+        raise ValueError(f"--hybrid-omega must be >= 0, got {omega!r}")
+    if omega > 0.0 and is_broadcast_method(method):
+        raise ValueError(
+            f"--hybrid-omega > 0 is only valid for per-turn methods (immediate, observed_rtg), "
+            f"not the broadcast method {method!r}."
+        )
+    return method
+
+
 def train(args) -> None:
+    method = validate_credit_args(args)
+
     import torch
 
-    method = resolve_method_name(args.method)
     args.method = method
 
     random.seed(args.seed)

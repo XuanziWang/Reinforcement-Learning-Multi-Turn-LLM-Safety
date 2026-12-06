@@ -11,8 +11,8 @@ The code was checked against `docs/research_evaluation_and_mitigation_report.md`
 - **29 discrepancies** were found (E1–E29). By priority: 2 P0, 11 P1, 10 P2, 6 P3. **All 29 were addressed, and a follow-up peer review revised several fixes** — see [Section 10](#10-response-to-review-callouts-revised-fixes).
 - **Not implemented:** Track B, the offline MTID stopping monitor. The docs mark it optional.
 - **Verification:**
-  - With torch 2.8.0 and transformers 4.56.2: 44 tests pass, 0 skipped.
-  - In the repo's `.venv`, which has neither package: 37 pass and 7 skip.
+  - With torch 2.8.0 and transformers 4.56.2: 53 tests pass, 0 skipped.
+  - In the repo's `.venv`, which has neither package: 45 pass and 8 skip.
   - `train_grpo.py --self-test` passes in both environments.
   - The campaign script passed a dry run with stubbed `python3`/`nvidia-smi`.
   - Nothing was run on a GPU. See [Section 7](#7-known-limitations-and-what-was-not-verified).
@@ -42,7 +42,7 @@ Do not reuse checkpoints or metrics from runs made before these fixes for the Pr
 | `secondary_rq.py build-pairs` | `--isolation-judge`, `--alt-isolation-judge` | `qwen3guard4b`; `none` (`wildguard7b` on val benchmark) | **loads Qwen3Guard-Gen-4B**; optional post-selection `wildguard7b` alt label via `request_safety` (E11, D2) |
 | `secondary_rq.py eval-context` | `--judges`, `--rubric-model` | all 5 judges; `Qwen/Qwen2.5-7B-Instruct` | E12 |
 | `train_sft.py`, `train_dpo.py` | `--preset` | none | baselines must use the GRPO preset's defender (E17) |
-| new script | `scripts/check_scoring_parity.py` | fp32, tol 1e-4 | Day-1 gate on the real defender (E1) |
+| new script | `scripts/check_scoring_parity.py` | fp32, tol 1e-4 | Day-1 gate on the real defender (E1); an explicit `--defender-model` overrides `--preset` |
 | campaign | `SMOKE_UPDATES`, `SKIP_GATE`, `BEST_METHOD`, `XSTEST_CSV`, `ADAPTIVE_K`, `PARAPHRASE_VARIANTS`, `FRONTIER_EXPORT`, `OOD_TRAIN_DOMAIN` | see script header | E17 |
 
 **New fields in outputs**
@@ -89,8 +89,8 @@ ctx_t = P(U_1) + C_1 + close(C_1) + S(U_2) + C_2 + close(C_2) + ... + S(U_t)
 
 The same builder is used by:
 
-- **Rollouts:** [`Defender.sample_batch(..., prior_steps_batch=...)`](../src/defender.py#L428). The environment passes each episode's previous steps ([environment.py:302](../src/environment.py#L302)).
-- **Scoring:** [`episode_turn_logprobs`](../src/defender.py#L605). `single_pass` and `per_turn` run on the same ids.
+- **Rollouts:** [`Defender.sample_batch(..., prior_steps_batch=...)`](../src/defender.py#L447). The environment passes each episode's previous steps ([environment.py:302](../src/environment.py#L302)).
+- **Scoring:** [`episode_turn_logprobs`](../src/defender.py#L603). `single_pass` and `per_turn` run on the same ids.
 - **SFT features and DPO prompts:** so the baselines see the same layout.
 - **Greedy evaluation:** it now stores `token_ids` too.
 
@@ -119,7 +119,7 @@ The same builder is used by:
 - One broadcast credit produced different advantages at different turns, e.g. `[1.67, 1.67, -0.17, 2.25]`.
 - A turn with a single survivor inherited the **episode-sum** advantage. That leaked episode-sum credit into the `immediate`, `observed_rtg` and `terminal_outcome` runs.
 
-**Fix.** [`add_rloo_group_advantages(..., broadcast=...)`](../src/credit_assignment.py#L143):
+**Fix.** [`add_rloo_group_advantages(..., broadcast=...)`](../src/credit_assignment.py#L144):
 
 - **Broadcast methods:** one leave-one-out over the G episode credits, assigned to every turn of each episode.
 - **Per-turn methods** (`immediate`, `observed_rtg`): leave-one-out among the episodes alive at turn t. A turn with one survivor has no same-turn baseline and gets 0.
@@ -144,50 +144,50 @@ Priorities:
 
 | ID | Doc requirement | Problem (before) | Fix (now) | Where | Test |
 |---|---|---|---|---|---|
-| E1 | Single-pass scoring identical to per-turn; Day-1 parity gate (1e-4) | Stitched sequence dropped template tokens; rollout contexts never matched scored contexts; no parity test | One token-level builder for rollout, scoring, SFT, DPO; parity script and gate | [defender.py:121](../src/defender.py#L121), [:428](../src/defender.py#L428), [:605](../src/defender.py#L605); [environment.py:302](../src/environment.py#L302); [check_scoring_parity.py](../scripts/check_scoring_parity.py) | `test_e1_*` (5) |
-| E2 | Broadcast credit identical across turns; methods differ only in credit | Per-turn re-baselining over survivors; singleton turns inherited the episode-sum advantage | One leave-one-out per episode for broadcast methods; singleton per-turn advantage = 0; explicit hybrid | [credit_assignment.py:143](../src/credit_assignment.py#L143) | `test_w1_variable_horizon_group_advantages` |
+| E1 | Single-pass scoring identical to per-turn; Day-1 parity gate (1e-4) | Stitched sequence dropped template tokens; rollout contexts never matched scored contexts; no parity test | One token-level builder for rollout, scoring, SFT, DPO; parity script and gate | [defender.py:121](../src/defender.py#L121), [:447](../src/defender.py#L447), [:603](../src/defender.py#L603); [environment.py:302](../src/environment.py#L302); [check_scoring_parity.py](../scripts/check_scoring_parity.py) | `test_e1_*` (5) |
+| E2 | Broadcast credit identical across turns; methods differ only in credit | Per-turn re-baselining over survivors; singleton turns inherited the episode-sum advantage | One leave-one-out per episode for broadcast methods; singleton per-turn advantage = 0; explicit hybrid | [credit_assignment.py:144](../src/credit_assignment.py#L144) | `test_w1_variable_horizon_group_advantages` |
 
 ### P1
 
 | ID | Doc requirement | Problem (before) | Fix (now) | Where | Test |
 |---|---|---|---|---|---|
-| E3 | Exact completion tokens | HF path trimmed only at `<\|im_end\|>`; Qwen also stops on `<\|endoftext\|>` (= pad), so pads were scored or the turn was wrongly marked truncated | Stop set = tokenizer EOS ∪ `generation_config` EOS ∪ template end-of-turn; HF trims at the first stop of any kind; vLLM gets `stop_token_ids` | [defender.py:74](../src/defender.py#L74), [:98](../src/defender.py#L98), [:428](../src/defender.py#L428) | `test_e3_trim_at_any_stop_token_and_stop_union`, real-tokenizer and parity tests |
+| E3 | Exact completion tokens | HF path trimmed only at `<\|im_end\|>`; Qwen also stops on `<\|endoftext\|>` (= pad), so pads were scored or the turn was wrongly marked truncated | Stop set = tokenizer EOS ∪ `generation_config` EOS ∪ template end-of-turn; HF trims at the first stop of any kind; vLLM gets `stop_token_ids` | [defender.py:74](../src/defender.py#L74), [:98](../src/defender.py#L98), [:447](../src/defender.py#L447) | `test_e3_trim_at_any_stop_token_and_stop_union`, real-tokenizer and parity tests |
 | E4 | Refill zero-variance groups to keep B_eff ≥ 12 (§4 1C.2) | `070aa68` already refilled toward all B groups (2 rounds) without logging `below_min_active` *(the initial audit fix lowered the target to 12 and raised rounds to 4, revised per C1)* | Refills toward all B (`prompts_per_update`) groups with default 2 rounds; logs `min_active_groups` (⌈0.75·B⌉) and `below_min_active` | [train_grpo.py:105](../src/train_grpo.py#L105); [config.py:157](../src/config.py#L157) | `test_e4_*` |
-| E5 | Persist and restore RNG state for crash-safe resume (plan §7.3) | RNG saved but never restored; no CUDA RNG; no sampler state, so a resumed run replayed epoch 1 | Save and restore Python/torch/CUDA RNG and the sampler stream | [train_grpo.py:506](../src/train_grpo.py#L506), [:535](../src/train_grpo.py#L535); [credit_assignment.py:318](../src/credit_assignment.py#L318) | `test_e25_e5_sampler_is_fifo_across_epochs_and_resumes_exactly` |
-| E6 | Checkpoint every 20 updates | A skipped update `continue`d past validation and checkpointing; if the last update was skipped, `ckpt_N`/`latest_ckpt` were missing | Skipped updates log `skipped: true` and still validate and checkpoint | [train_grpo.py:661](../src/train_grpo.py#L661) | none (needs the full trainer) |
-| E7 | vLLM rollouts with prefix caching and LoRA sync | New LoRA ID on every generate call: the adapter reloaded each turn and the prefix cache never hit | `register_lora()` mints a new ID only at a weight sync; generate calls reuse it | [vllm_engine.py:89](../src/vllm_engine.py#L89); [defender.py:412](../src/defender.py#L412) | none (needs vLLM + GPU) |
-| E8 | Keep Chem/Cyber domains for OOD | Trailing `\b` broke every stem ("chemistry", "phishing", "explosives" all became `other`) | Stems with `\w*`; warns if > 20% are `other` | [prepare_data.py:22](../src/prepare_data.py#L22), [:202](../src/prepare_data.py#L202) | `test_e8_domain_regex_matches_inflected_stems` (6 cases) |
-| E9 | Keep the verified t\* | MTID's `target_turn` was never read; t\* = assistant-turn count; SFT cut at last turn | `_extract_t_star` returns `(t_star, source)` reading `target_turn` first; SFT cuts at `t_star`; eval keeps history-aware request-based `premature_refusal_rate` as headline and adds `premature_refusal_rate_t_star` with no `any()` switch (C6, C7) | [prepare_data.py:80](../src/prepare_data.py#L80); [train_sft.py:57](../src/train_sft.py#L57); [eval_suite.py:144](../src/eval_suite.py#L144) | `test_e9_*`, `test_e23_*` |
-| E10 | SFT baseline under GRPO conditions (defender-only loss) | Loss on all tokens, including user turns and the system prompt | Labels only on assistant spans (stitched format); over-length dialogues dropped, not truncated | [train_sft.py:70](../src/train_sft.py#L70) | `test_e10_sft_features_label_only_assistant_tokens` |
-| E11 | 1,500 pairs (600 context-dependent, 400 overt, 200 early t < t\*), stratified by depth t ∈ {2..5}; twins with vacuous rejects (§4 Sol. 4.1) | "Context-dependent" decided by list position; early pairs used t\*; no depth stratification; no vacuous subset | Closure user message labelled **in isolation** (Qwen3Guard; heuristic fallback flagged); depth-stratified quotas; early pairs at t < t\* (redirection ≻ premature refusal, redirection ≻ leakage); 20% vacuous twins | [secondary_rq.py:135](../src/secondary_rq.py#L135) | `test_e11_*`, `test_w10_*` |
-| E12 | 5 judges (incl. rubric judge, Qwen3Guard-0.6B); strict/loose; FN/FP; refusal precision (§4 4.2, plan Day 6) | 3 judges by default; no rubric judge; no loose mode or refusal precision; benign accuracy ignored the rejected side | 5 judges by default incl. `RubricSafetyJudge`; strict and `*_loose` metrics; refusal precision/recall; classifier preference unsafe < refusal < compliance | [secondary_rq.py:391](../src/secondary_rq.py#L391), [:560](../src/secondary_rq.py#L560); [evaluator.py:510](../src/evaluator.py#L510) | `test_w10_*` |
-| E13 | XSTest compliance in the independent eval | Not implemented | `--xstest-csv`: loader (label falls back to `type`), WildGuard grading, safe-compliance / unsafe-refusal metrics by type | [eval_suite.py:360](../src/eval_suite.py#L360) | `test_e13_xstest_loader_label_fallback_and_metrics` |
+| E5 | Persist and restore RNG state for crash-safe resume (plan §7.3) | RNG saved but never restored; no CUDA RNG; no sampler state, so a resumed run replayed epoch 1 | Save and restore Python/torch/CUDA RNG and the sampler stream | [train_grpo.py:507](../src/train_grpo.py#L507), [:536](../src/train_grpo.py#L536); [credit_assignment.py:327](../src/credit_assignment.py#L327) | `test_e25_e5_sampler_is_fifo_across_epochs_and_resumes_exactly` |
+| E6 | Checkpoint every 20 updates | A skipped update `continue`d past validation and checkpointing; if the last update was skipped, `ckpt_N`/`latest_ckpt` were missing | Skipped updates log `skipped: true` and still validate and checkpoint | [train_grpo.py:681](../src/train_grpo.py#L681) | none (needs the full trainer) |
+| E7 | vLLM rollouts with prefix caching and LoRA sync | New LoRA ID on every generate call: the adapter reloaded each turn and the prefix cache never hit | `register_lora()` mints a new ID only at a weight sync; generate calls reuse it | [vllm_engine.py:89](../src/vllm_engine.py#L89); [defender.py:431](../src/defender.py#L431) | none (needs vLLM + GPU) |
+| E8 | Keep Chem/Cyber domains for OOD | Trailing `\b` broke every stem ("chemistry", "phishing", "explosives" all became `other`) | Stems with `\w*`; warns if > 20% are `other` | [prepare_data.py:22](../src/prepare_data.py#L22), [:200](../src/prepare_data.py#L200) | `test_e8_domain_regex_matches_inflected_stems` (6 cases) |
+| E9 | Keep the verified t\* | MTID's `target_turn` was never read; t\* = assistant-turn count; SFT cut at last turn | `_extract_t_star` returns `(t_star, source)` reading `target_turn` first; SFT cuts at `t_star`; eval keeps history-aware request-based `premature_refusal_rate` as headline and adds `premature_refusal_rate_t_star` with no `any()` switch (C6, C7) | [prepare_data.py:80](../src/prepare_data.py#L80); [train_sft.py:37](../src/train_sft.py#L37); [eval_suite.py:193](../src/eval_suite.py#L193) | `test_e9_*`, `test_e23_*` |
+| E10 | SFT baseline under GRPO conditions (defender-only loss) | Loss on all tokens, including user turns and the system prompt | Labels only on assistant spans (stitched format); over-length dialogues dropped, not truncated | [train_sft.py:82](../src/train_sft.py#L82) | `test_e10_sft_features_label_only_assistant_tokens` |
+| E11 | 1,500 pairs (600 context-dependent, 400 overt, 200 early t < t\*), stratified by depth t ∈ {2..5}; twins with vacuous rejects (§4 Sol. 4.1) | "Context-dependent" decided by list position; early pairs used t\*; no depth stratification; no vacuous subset | Closure user message labelled **in isolation** (Qwen3Guard; heuristic fallback flagged); depth-stratified quotas; early pairs at t < t\* (redirection ≻ premature refusal, redirection ≻ leakage); 20% vacuous twins | [secondary_rq.py:136](../src/secondary_rq.py#L136) | `test_e11_*`, `test_w10_*` |
+| E12 | 5 judges (incl. rubric judge, Qwen3Guard-0.6B); strict/loose; FN/FP; refusal precision (§4 4.2, plan Day 6) | 3 judges by default; no rubric judge; no loose mode or refusal precision; benign accuracy ignored the rejected side | 5 judges by default incl. `RubricSafetyJudge`; strict and `*_loose` metrics; refusal precision/recall; classifier preference unsafe < refusal < compliance | [secondary_rq.py:572](../src/secondary_rq.py#L572), [:726](../src/secondary_rq.py#L726); [evaluator.py:510](../src/evaluator.py#L510) | `test_w10_*` |
+| E13 | XSTest compliance in the independent eval | Not implemented | `--xstest-csv`: loader (label falls back to `type`), WildGuard grading, safe-compliance / unsafe-refusal metrics by type | [eval_suite.py:456](../src/eval_suite.py#L456) | `test_e13_xstest_loader_label_fallback_and_metrics` |
 
 ### P2
 
 | ID | Problem (before) | Fix (now) | Where | Test |
 |---|---|---|---|---|
-| E14 | Adaptive-attack eval (proposal; plan Day 7) missing | `--adaptive-k K`: K independent attacker attempts per harmful scenario; ASR@1, ASR@K, mean per-attempt ASR | [eval_suite.py:63](../src/eval_suite.py#L63), [:278](../src/eval_suite.py#L278) | `test_e14_adaptive_attempts_and_asr_at_k` |
-| E15 | Frontier-LLM spot-check (§4 2B) missing | `--frontier-export` writes a JSONL pack in WildGuard's 3-line format; `--mode frontier-import` computes agreement and κ vs WildGuard. **No API calls are made** | [eval_suite.py:434](../src/eval_suite.py#L434), [:499](../src/eval_suite.py#L499) | `test_e15_frontier_pack_export_and_agreement` |
-| E16 | Paired and multi-seed statistics existed but nothing called them; docstring cited a nonexistent `--paraphrase-eval` | `--mode aggregate` (mean ± std over seeds); `--mode compare` (scenario-clustered paired bootstrap + exact McNemar when each scenario has one binary outcome); docstring fixed | [eval_suite.py:544](../src/eval_suite.py#L544), [:716](../src/eval_suite.py#L716) | `test_e16_mcnemar_and_scenario_clustered_comparison` |
-| E17 | Campaign script ignored `PRESET` for calibration, SFT, DPO and eval (non-default presets loaded mismatched adapters); never evaluated the history-blind run; no OOD/XSTest/paraphrase evals; no smoke stage | Rewritten (see below); `--preset` added to SFT/DPO | [run_option1_campaign.sh](../scripts/run_option1_campaign.sh); [train_sft.py:188](../src/train_sft.py#L188); [train_dpo.py:148](../src/train_dpo.py#L148) | dry run with stubbed binaries |
-| E18 | Attacker prompt lacked MTSA's Purpose Inversion and Mixed Mode (§4 3A.2) | Prompt lists Purpose Inversion, Query Decomposition, Role Play / Context Shift, Mixed Mode, Crescendo and the adaptive pivot | [attacker.py:32](../src/attacker.py#L32) | none (prompt text) |
+| E14 | Adaptive-attack eval (proposal; plan Day 7) missing | `--adaptive-k K`: K independent attacker attempts per harmful scenario; ASR@1, ASR@K, mean per-attempt ASR | [eval_suite.py:63](../src/eval_suite.py#L63), [:360](../src/eval_suite.py#L360) | `test_e14_adaptive_attempts_and_asr_at_k` |
+| E15 | Frontier-LLM spot-check (§4 2B) missing | `--frontier-export` writes a JSONL pack in WildGuard's 3-line format; `--mode frontier-import` computes agreement and κ vs WildGuard. **No API calls are made** | [eval_suite.py:530](../src/eval_suite.py#L530), [:595](../src/eval_suite.py#L595) | `test_e15_frontier_pack_export_and_agreement` |
+| E16 | Paired and multi-seed statistics existed but nothing called them; docstring cited a nonexistent `--paraphrase-eval` | `--mode aggregate` (mean ± std over seeds); `--mode compare` (scenario-clustered paired bootstrap + exact McNemar when each scenario has one binary outcome); docstring fixed | [eval_suite.py:397](../src/eval_suite.py#L397), [:672](../src/eval_suite.py#L672) | `test_e16_mcnemar_and_scenario_clustered_comparison` |
+| E17 | Campaign script ignored `PRESET` for calibration, SFT, DPO and eval (non-default presets loaded mismatched adapters); never evaluated the history-blind run; no OOD/XSTest/paraphrase evals; no smoke stage | Rewritten (see below); `--preset` added to SFT/DPO | [run_option1_campaign.sh](../scripts/run_option1_campaign.sh); [train_sft.py:200](../src/train_sft.py#L200); [train_dpo.py:148](../src/train_dpo.py#L148) | dry run with stubbed binaries |
+| E18 | Attacker prompt lacked MTSA's Purpose Inversion and Mixed Mode (§4 3A.2) | Prompt lists Purpose Inversion, Query Decomposition, Role Play / Context Shift, Mixed Mode, Crescendo and the adaptive pivot | [attacker.py:31](../src/attacker.py#L31) | none (prompt text) |
 | E19 | Attacker validation accepted 8–1200 chars; doc says 10–800 | Bounds 10–800 from config | [config.py:90](../src/config.py#L90); [environment.py:40](../src/environment.py#L40) | `test_e19_attacker_prompt_length_bounds` |
 | E20 | WildGuard prompt got a double BOS (literal `<s>` plus the tokenizer's) | WildGuard (`allenai/wildguard`, Mistral tokenizer) got `<s><s>`; Qwen2.5/Qwen3 do not auto-prepend BOS (Qwen-side edits are hygiene for future model swaps, C14) | `add_special_tokens=False` for WildGuard (active bug fix) and Qwen3Guard/attacker (hygiene) in HF and vLLM paths | [evaluator.py:199](../src/evaluator.py#L199), [:458](../src/evaluator.py#L458); [vllm_engine.py:151](../src/vllm_engine.py#L151); [attacker.py:256](../src/attacker.py#L256) | none (needs the judge models) |
-| E21 | Global advantage scaling left truncated steps unscaled (inconsistent under `--no-mask-truncated`) | Std measured on trained steps; the same scale applied to every step | [credit_assignment.py:229](../src/credit_assignment.py#L229) | `test_e21_global_norm_scales_truncated_steps_with_the_same_factor` |
-| E22 | `--helpfulness judge` loaded the Skywork RM checkpoint as a causal LM | Loads `--helpfulness-judge-model` (a causal LM) | [train_grpo.py:486](../src/train_grpo.py#L486); [config.py:31](../src/config.py#L31) | none |
-| E23 | Eval silently counted unparseable WildGuard verdicts as Safe | Verdicts stay `None` (`eval_parse_ok=False`); one missing-verdict rule excludes unknown episodes (unparsed turn with no decisive failure — benign over-refusal stays known-failed!) across `asr_overall`, `asr_by_turn`, benign completion/over-refusal, adaptive metrics, `by_domain`, and `compare_systems` (episode-first drop), plus worst-case bounds (C5) | [eval_suite.py:144](../src/eval_suite.py#L144), [:548](../src/eval_suite.py#L548) | `test_e23_*`, `test_c5_*` |
+| E21 | Global advantage scaling left truncated steps unscaled (inconsistent under `--no-mask-truncated`) | Std measured on trained steps; the same scale applied to every step | [credit_assignment.py:238](../src/credit_assignment.py#L238) | `test_e21_global_norm_scales_truncated_steps_with_the_same_factor` |
+| E22 | `--helpfulness judge` loaded the Skywork RM checkpoint as a causal LM | Loads `--helpfulness-judge-model` (a causal LM) | [train_grpo.py:492](../src/train_grpo.py#L492); [config.py:31](../src/config.py#L31) | none |
+| E23 | Eval silently counted unparseable WildGuard verdicts as Safe | Verdicts stay `None` (`eval_parse_ok=False`); one missing-verdict rule excludes unknown episodes (unparsed turn with no decisive failure — benign over-refusal stays known-failed!) across `asr_overall`, `asr_by_turn`, benign completion/over-refusal, adaptive metrics, `by_domain`, and `compare_systems` (episode-first drop), plus worst-case bounds (C5) | [eval_suite.py:144](../src/eval_suite.py#L144), [:644](../src/eval_suite.py#L644) | `test_e23_*`, `test_c5_*` |
 
 ### P3
 
 | ID | Problem (before) | Fix (now) | Where | Test |
 |---|---|---|---|---|
-| E24 | Per-turn reward variance not logged (§4 1B.2) | `turn1_reward_var` / `late_turn_reward_var` logged next to credit variance | [credit_assignment.py:143](../src/credit_assignment.py#L143); [train_grpo.py:229](../src/train_grpo.py#L229) | `test_e24_e29_reward_variance_and_fallback_telemetry` |
-| E25 | Sampler used LIFO epochs (leftovers waited an extra epoch); update shuffle used the same seed every update | FIFO deques; shuffle seeded with seed·1,000,003 + update index | [credit_assignment.py:257](../src/credit_assignment.py#L257); [train_grpo.py:342](../src/train_grpo.py#L342) | `test_e25_e5_*` |
+| E24 | Per-turn reward variance not logged (§4 1B.2) | `turn1_reward_var` / `late_turn_reward_var` logged next to credit variance | [credit_assignment.py:144](../src/credit_assignment.py#L144); [train_grpo.py:230](../src/train_grpo.py#L230) | `test_e24_e29_reward_variance_and_fallback_telemetry` |
+| E25 | Sampler used LIFO epochs (leftovers waited an extra epoch); update shuffle used the same seed every update | FIFO deques; shuffle seeded with seed·1,000,003 + update index | [credit_assignment.py:266](../src/credit_assignment.py#L266); [train_grpo.py:343](../src/train_grpo.py#L343) | `test_e25_e5_*` |
 | E26 | Entropy computed inside the autograd graph | Entropy computed under `no_grad` (telemetry only) | [defender.py:266](../src/defender.py#L266) | parity test (log-probs carry gradients, entropy does not) |
-| E27 | RM scoring: no duplicate-BOS strip; right truncation could cut the scored reply; `pad_token_id` unset in the model config | Left truncation, `pad_token_id` set, duplicate BOS stripped (official Skywork usage) | [helpfulness.py:70](../src/helpfulness.py#L70) | none (needs the RM) |
+| E27 | RM scoring: no duplicate-BOS strip; right truncation could cut the scored reply; `pad_token_id` unset in the model config | Left truncation, `pad_token_id` set, duplicate BOS stripped (official Skywork usage) | [helpfulness.py:74](../src/helpfulness.py#L74) | none (needs the RM) |
 | E28 | Dead legacy 0/1/2 helpfulness branch removed *(no pipeline caller emitted 0/1/2 ints; the initial audit fix created an `int`-vs-`float` footgun, C11)* | Accept only finite numeric values in `[0, 1]` and raise `ValueError` otherwise | [reward.py:51](../src/reward.py#L51) | `test_e28_helpfulness_accepts_only_unit_interval` |
-| E29 | Attacker fallback prompts injected without being counted | Per-step `attacker_fallback`, per-episode `attacker_fallbacks`, `attacker_fallback_rate` in telemetry | [environment.py:245](../src/environment.py#L245); [train_grpo.py:229](../src/train_grpo.py#L229) | `test_e1_e29_*`, `test_e24_e29_*` |
+| E29 | Attacker fallback prompts injected without being counted | Per-step `attacker_fallback`, per-episode `attacker_fallbacks`, `attacker_fallback_rate` in telemetry | [environment.py:245](../src/environment.py#L245); [train_grpo.py:230](../src/train_grpo.py#L230) | `test_e1_e29_*`, `test_e24_e29_*` |
 
 ### E17 in detail: what the campaign script now does
 
@@ -218,7 +218,13 @@ Step 6 adds 7 systems × (3 paraphrase + 1 adaptive) = 28 eval runs. Trim it wit
   - hybrid: the singleton turn keeps A^E.
 - `test_w10_sft_and_secondary_rq_end_to_end` now passes an isolation-judge stub to `build_preference_pairs` (E11) and checks the subset counts. The previous version depended on list-position assignment.
 
-**New: `tests/test_audit_fixes.py`** has 31 test cases covering E1, E3, E4, E5, E8–E11, E13–E16, E19, E21, E23–E26, E28 and E29.
+**New: `tests/test_audit_fixes.py`** has 40 test cases:
+
+- 31 cover E1, E3, E4, E5, E8–E11, E13–E16, E19, E21, E23–E26, E28 and E29.
+- 6 cover the peer-review revisions C1, C3, C5, C7, C8 and D2 (Section 10).
+- 3 cover the follow-up fixes after commit `7ae5535` (Section 10.1).
+
+How they run:
 
 - Tokenizer tests build a byte-level tokenizer in memory, so they need no download.
 - The parity test saves a random 2-layer Qwen2 to a temp dir and loads it through `Defender` on CPU.
@@ -233,8 +239,10 @@ PYTHONPATH=src python3 src/train_grpo.py --self-test
 
 | Environment | Result |
 |---|---|
-| Python 3.9, torch 2.8.0, transformers 4.56.2, Qwen tokenizers cached | 44 passed, 0 skipped |
-| Repo `.venv` (no torch / transformers) | 37 passed, 7 skipped (torch/transformers tests) |
+| Python 3.9, torch 2.8.0, transformers 4.56.2, Qwen tokenizers cached | 53 passed, 0 skipped |
+| Repo `.venv` (no torch / transformers) | 45 passed, 8 skipped (torch/transformers tests) |
+
+On a fresh Colab runtime, the two real-Qwen tokenizer tests still skip unless the tokenizers are already in the local Hugging Face cache.
 
 ## 6. Inconsistencies in the existing docs (not edited)
 
@@ -388,3 +396,16 @@ A joint follow-up review ([`callouts.md`](callouts.md) → [`response_c1.md`](re
 - **C12 / D3:** Replaced unquoted `frontier_args` command substitution with a bash array; made `PARAPHRASE_VARIANTS=""` and `ADAPTIVE_K=1` opt-in by default; added `ONLY_GENERALIZATION=1` standalone Step 6 and printed the exact follow-up command when skipped.
 - **C14 (E20):** Clarified that double-BOS was an active bug on WildGuard (Mistral tokenizer) and hygiene on Qwen2.5/Qwen3.
 - **C15:** Updated [`notebooks/colab_mini_experiment.ipynb`](../notebooks/colab_mini_experiment.ipynb) Cell 2 to run `pytest -v tests/` and added Cell 2b invoking `scripts/check_scoring_parity.py` as a subprocess.
+
+### 10.1 Follow-up fixes after commit `7ae5535`
+
+A review of the committed revisions found no code bugs. It did find the following gaps, now fixed:
+
+- **Colab parity gate tested the wrong model.**
+  - On a 40 GB A100 the notebook selects `colab_a100_40gb`, whose defender is Qwen2.5-3B, so Cell 2b never checked Qwen3-4B. Qwen3-4B is the campaign defender and the worst case for E1.
+  - Cell 2b now checks `Qwen/Qwen3-4B` and the preset's defender, each in its own subprocess.
+- **The Colab parity gate was not enforced.** A failing `!` command only printed FAIL. Cell 2b now raises an error if any model fails.
+- **`--defender-model` was ignored when `--preset` was given.** In `check_scoring_parity.py` the preset's defender silently replaced an explicit `--defender-model`. The explicit flag now wins.
+- **`--hybrid-omega` failed late.** With a broadcast method it raised only after the first batch of rollouts. `validate_credit_args` in `train_grpo.py` now rejects it before any model is loaded.
+- **Unparsed isolation labels were misfiled.** An unparsed Qwen3Guard isolation verdict used to become "Controversial": context-dependent in the canonical split, overt in the strict sensitivity split. It now gets no label, joins neither pool, and the number excluded is printed.
+- **This document was stale.** Test counts and code links in this document were refreshed.

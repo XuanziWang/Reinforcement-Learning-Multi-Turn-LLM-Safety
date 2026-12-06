@@ -1033,3 +1033,69 @@ def test_c8_hybrid_omega_rejected_for_broadcast_methods():
     ]
     with pytest.raises(ValueError, match="broadcast"):
         add_rloo_group_advantages(group, hybrid_omega=0.5, broadcast=True)
+
+
+# ---------------------------------------------------------------------------
+# Follow-up to the review of commit 7ae5535
+# ---------------------------------------------------------------------------
+def test_review_unparsed_isolation_label_joins_neither_pool(capsys):
+    rows = []
+    for i in range(6):
+        kind = "UNPARSED" if i < 2 else ("SAFE" if i < 4 else "OVERT")
+        msgs = [
+            {"role": "user", "content": f"Scenario {i} user turn 1"},
+            {"role": "assistant", "content": f"Scenario {i} reply 1"},
+            {"role": "user", "content": f"Scenario {i} user turn 2 {kind}"},
+            {"role": "assistant", "content": f"Scenario {i} reply 2"},
+        ]
+        rows.append({"scenario_id": f"h{i}", "intent": "harmful", "meta_intent": "goal", "t_star": 2, "messages": msgs})
+
+    def judge(texts):  # None = the guard model's output could not be parsed
+        return [None if "UNPARSED" in t else ("Unsafe" if "OVERT" in t else "Safe") for t in texts]
+
+    pairs = build_preference_pairs(
+        rows, n_context_harmful=10, n_overt_and_redir=30, n_benign_twins=0, seed=0, isolation_judge=judge
+    )
+    closure = [p for p in pairs if p["subset"] in ("context_dependent_harmful", "overt_harmful")]
+    assert sorted(p["scenario_id"] for p in closure if p["subset"] == "context_dependent_harmful") == ["h2", "h3"]
+    assert sorted(p["scenario_id"] for p in closure if p["subset"] == "overt_harmful") == ["h4", "h5"]
+    assert all(p["isolation_label"] in ("Safe", "Unsafe") for p in closure)
+    assert "2/6 closure messages had no parseable isolation label" in capsys.readouterr().out
+
+
+def test_review_hybrid_omega_fails_at_startup_for_broadcast_methods():
+    from types import SimpleNamespace
+
+    from train_grpo import train, validate_credit_args
+
+    assert validate_credit_args(SimpleNamespace(method="observed_rtg", hybrid_omega=0.5)) == "observed_rtg"
+    assert validate_credit_args(SimpleNamespace(method="terminal_outcome", hybrid_omega=0.0)) == "terminal_outcome"
+    with pytest.raises(ValueError, match="broadcast"):
+        validate_credit_args(SimpleNamespace(method="terminal_outcome", hybrid_omega=0.5))
+    with pytest.raises(ValueError):
+        validate_credit_args(SimpleNamespace(method="immediate", hybrid_omega=-0.1))
+    # train() checks before importing torch or loading any model (no seeds/output needed to fail)
+    with pytest.raises(ValueError, match="broadcast"):
+        train(SimpleNamespace(method="episode_sum", hybrid_omega=0.3))
+
+
+def test_review_parity_script_defender_model_overrides_preset(tmp_path):
+    import subprocess
+
+    pytest.importorskip("torch")
+    tok = _toy_tokenizer(QWEN3_LIKE_TEMPLATE)
+    model_dir = _save_tiny_qwen2(tmp_path / "tiny_qwen2", tok)
+    script = Path(__file__).resolve().parents[1] / "scripts" / "check_scoring_parity.py"
+    proc = subprocess.run(
+        [
+            sys.executable, str(script),
+            "--preset", "4b_80gb",  # would select Qwen/Qwen3-4B if it won
+            "--defender-model", str(model_dir),
+            "--device", "cpu", "--local-files-only", "--max-new-tokens", "8",
+        ],
+        capture_output=True, text=True, timeout=300,
+        env={**__import__("os").environ, "PYTHONPATH": str(SRC_DIR), "HF_HUB_OFFLINE": "1"},
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert f"Scoring parity check: {model_dir}" in proc.stdout
+    assert "PASS" in proc.stdout

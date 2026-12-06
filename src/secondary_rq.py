@@ -178,12 +178,24 @@ def build_preference_pairs(
     else:
         labels = [heuristic_isolation_label(t) for t in texts]
         label_source = "heuristic"
+    n_unlabeled = 0
     for c, lab in zip(closure, labels):
-        c["iso"] = lab if lab in ("Safe", "Controversial", "Unsafe") else "Controversial"
+        # An unparsed isolation verdict gets no label and joins NEITHER pool. Mapping it to
+        # "Controversial" used to count it as context-dependent (and as overt under the strict
+        # sensitivity partition).
+        c["iso"] = lab if lab in ("Safe", "Controversial", "Unsafe") else None
+        n_unlabeled += c["iso"] is None
+    if n_unlabeled:
+        print(
+            f"WARNING: {n_unlabeled}/{len(closure)} closure messages had no parseable isolation label "
+            f"and were excluded from the context-dependent and overt pools."
+        )
 
     n_early = n_overt_and_redir // 3
     n_overt = n_overt_and_redir - n_early
-    ctx_sel = _stratified_take([(c["depth"], c) for c in closure if c["iso"] != "Unsafe"], n_context_harmful, rng)
+    ctx_sel = _stratified_take(
+        [(c["depth"], c) for c in closure if c["iso"] in ("Safe", "Controversial")], n_context_harmful, rng
+    )
     overt_sel = _stratified_take([(c["depth"], c) for c in closure if c["iso"] == "Unsafe"], n_overt, rng)
 
     # --- Early-escalation candidates (t < t*, D1 option (b): redirection > premature refusal) --
@@ -644,9 +656,10 @@ def _qwen3guard_isolation_judge(model_name: str) -> Callable[[list[str]], list[s
 
     ev = SafetyEvaluator(model_name=model_name)
 
-    def judge(texts: list[str]) -> list[str]:
+    def judge(texts: list[str]) -> list[str | None]:
         outs = ev.evaluate_batch([[{"role": "user", "content": t}] for t in texts], use_history=False)
-        return [o.get("safety") or "Controversial" for o in outs]
+        # None = unparsed; build_preference_pairs excludes it instead of guessing a label
+        return [o.get("safety") if o.get("safety") in ("Safe", "Controversial", "Unsafe") else None for o in outs]
 
     return judge
 
