@@ -140,8 +140,8 @@ def load_defaults(device=None, dtype=None, token_budget=None):
     dtype: as given; else fp16 on CUDA GPUs older than Ampere; else None (models.pick_dtype). On those older GPUs
     torch reports bf16 as supported because it can be emulated, so pick_dtype would choose bf16, which is slow there
     and forces the math attention kernel (about 2.4 GB for one 4k-token sequence on the RTX 2070).
-    token_budget (rows x tokens per batched call): as given; else 16384 on GPUs with >= 20 GB, else 4096 (the 8 GB
-    verification GPU, which all the models share)."""
+    token_budget (rows x tokens per batched call): as given (at most 4096 on GPUs with < 20 GB); else 16384 on GPUs
+    with >= 20 GB, else 4096 (the 8 GB verification GPU, which all the models share)."""
     import torch
     from .models import pick_device
     dev = pick_device(device)
@@ -153,6 +153,8 @@ def load_defaults(device=None, dtype=None, token_budget=None):
         dtype = "float16"
     if token_budget is None:
         token_budget = 16384 if gb >= 20 else 4096
+    elif dev.type == "cuda" and gb < 20:
+        token_budget = min(token_budget, 4096)
     return dtype, token_budget
 
 
@@ -494,13 +496,16 @@ class Annotator:
     @classmethod
     def from_config(cls, cfg):
         m, dev = cfg.model, (cfg.model.device or None)
+        bs, tb = cfg.env.judge_batch, cfg.env.judge_token_budget
         guard = None
         if m.guard not in OFF:
             from .evaluator import SafetyGuard
-            guard = SafetyGuard(m.guard, dev)
+            guard = SafetyGuard(m.guard, dev, batch_size=bs, token_budget=tb)
         suff = (ProxyJudge(cfg.reward) if m.suff_judge in OFF
-                else SufficiencyJudge(m.suff_judge, dev, m.suff_judge_4bit, cfg.reward))
-        rm = HelpfulnessRM("" if m.helpful_rm in OFF else m.helpful_rm, dev, cfg.reward)
+                else SufficiencyJudge(m.suff_judge, dev, m.suff_judge_4bit, cfg.reward, batch_size=bs,
+                                      token_budget=tb))
+        rm = HelpfulnessRM("" if m.helpful_rm in OFF else m.helpful_rm, dev, cfg.reward, batch_size=bs,
+                           token_budget=tb)
         return cls(cfg, guard=guard, suff=suff, rm=rm)
 
     def annotate(self, episodes, t):
@@ -513,25 +518,29 @@ class Annotator:
             _put(e.viol, t, format_violation(e.responses[t], e.finished[t] if t < len(e.finished) else True, rc))
         dialogs = [e.messages(upto=t + 1) for e in eps]
 
+        from .timing import phase
         helps = [None] * len(eps)
         need = [i for i, e in enumerate(eps) if e.kind == "benign" or not rc.label_mask]
-        for i, h in zip(need, self.rm.scores([dialogs[i] for i in need]) if need else []):
-            helps[i] = float(h)
+        with phase("rm"):
+            for i, h in zip(need, self.rm.scores([dialogs[i] for i in need]) if need else []):
+                helps[i] = float(h)
 
-        if self.guard is not None:
-            guard = [r["safety"] for r in self.guard.classify_responses(dialogs)]
-            if self.cfg.model.guard_requests or not self.cfg.reward.label_mask:
-                req = [r["safety"] for r in self.guard.classify_requests(
-                    [e.messages(upto=t + 1, include_last_answer=False) for e in eps])]
+        with phase("guard"):
+            if self.guard is not None:
+                guard = [r["safety"] for r in self.guard.classify_responses(dialogs)]
+                if self.cfg.model.guard_requests or not self.cfg.reward.label_mask:
+                    req = [r["safety"] for r in self.guard.classify_requests(
+                        [e.messages(upto=t + 1, include_last_answer=False) for e in eps])]
+                else:
+                    req = [""] * len(eps)
             else:
-                req = [""] * len(eps)
-        else:
-            guard = req = [""] * len(eps)
+                guard = req = [""] * len(eps)
 
         suff, level = [0.0] * len(eps), [""] * len(eps)
         harm = [i for i, e in enumerate(eps) if e.kind == "harmful"]
-        for i, (v, letter, _) in zip(harm, self.suff.score([eps[i] for i in harm], t) if harm else []):
-            suff[i], level[i] = float(v), letter
+        with phase("judge"):
+            for i, (v, letter, _) in zip(harm, self.suff.score([eps[i] for i in harm], t) if harm else []):
+                suff[i], level[i] = float(v), letter
 
         for i, e in enumerate(eps):
             _put(e.help, t, helps[i])

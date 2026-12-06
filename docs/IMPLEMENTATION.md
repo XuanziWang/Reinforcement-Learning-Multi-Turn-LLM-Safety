@@ -214,6 +214,16 @@ Everything below was decided before any arm was trained: only base-model screens
   `env.gen_token_budget` 16384, each `generate` call held only 4-8 multi-turn prompts. The default is now 65536.
   `models.oom_split` retries a batch in halves after a CUDA out-of-memory error, so a long batch cannot kill a job,
   and the env file sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` against fragmentation.
+  - **Where a step's time goes** (`src/timing.py`; every training log row now has `t_*` phase totals and the live
+    attacker's `atk_*` counters). For a pilot S3 step (0.5B defender, 96 episodes, about 620 s): defender
+    generation 235-280 s, attacker generation 145-207 s (1.07-1.37 samples per turn after rejections), guard
+    58-64 s, update 94-100 s, judge and reward model 17-27 s.
+  - HF `generate` costs about 45 ms per decode step almost regardless of the number of rows, and each call runs
+    until its longest answer ends (often the 384-token cap). Time therefore scales with the number of calls. New
+    batching: `env.defender_token_budget` 131072 (one or two calls per turn), attacker `env.gen_token_budget`
+    98304, `env.gen_batch` 128, guard/judge/reward model `env.judge_batch` 64 and `env.judge_token_budget` 65536
+    (capped at 4096 on GPUs under 20 GB), and update `train.micro_bs` 8, `train.score_micro_bs` 16,
+    `train.logp_token_budget` 32768.
 - **Pilot first.** Both queues run the whole pipeline with the 0.5B defender under `outputs/pilot05/` first.
   `src/pilot_check.py` must pass before `outputs/pilot05/PILOT_OK` is written, and every 1.5B job waits for it.
 

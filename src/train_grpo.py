@@ -20,6 +20,7 @@ from pathlib import Path
 
 from . import credit_assignment as credit
 from . import reward as rw
+from . import timing
 from .config import Config, add_cli_overrides, config_from_args
 from .environment import make_attacker, mc_futures, run_episodes
 from .episode import make_group_episodes
@@ -44,6 +45,12 @@ def _build_judging(cfg):
             return [float(v) for v in suff.score_text_pairs(goals, texts)]
         screen_fn.batched = True
     return annotator, make_attacker(cfg, screen_fn=screen_fn)
+
+
+def _attacker_stats(attacker):
+    """The live attacker's counters since the last call (samples, retries, rejections by reason), prefixed atk_."""
+    take = getattr(attacker, "reset_stats", None)
+    return {f"atk_{k}": v for k, v in take().items()} if take else {}
 
 
 def _seed_all(seed):
@@ -116,25 +123,30 @@ def cmd_train(cfg, args):
 
     for step in range(start, tc.steps):
         t0 = time.time()
+        timing.reset()
         _seed_all(tc.seed * 100003 + step)              # the same sampling seed per step in every arm
         eps = make_group_episodes([index[s] for s in sched[step]], tc.G)
         run_episodes(policy, attacker, annotator, eps, cfg, terminate=True)
         for e in eps:
             rw.compute_rewards(e, cfg.reward, terminate=True)
         t_roll = time.time() - t0
-        conts = mc_futures(policy, attacker, annotator, eps, cfg) if tc.arm == "S4" else None
+        with timing.phase("futures"):
+            conts = mc_futures(policy, attacker, annotator, eps, cfg) if tc.arm == "S4" else None
         A, xs, base, s = credit.advantages(tc.arm, eps, tc.gamma, conts, scaler)
         tied = credit.tied_groups(eps, A) if tc.skip_tied else set()
         items = build_items(eps, A, tied)
-        diag = grpo_step(policy, opt, items, tc, _l_norm(cfg))
+        with timing.phase("update"):
+            diag = grpo_step(policy, opt, items, tc, _l_norm(cfg))
         row = {"step": step, "arm": tc.arm, "scale": s, "items": len(items),
                "tied_groups": len(tied) / max(1, len({e.group for e in eps})),
-               "sec": time.time() - t0, "sec_rollout": t_roll, **batch_stats(eps, cfg), **diag}
+               "sec": time.time() - t0, "sec_rollout": t_roll, **batch_stats(eps, cfg), **diag,
+               **timing.snapshot(), **_attacker_stats(attacker)}
         with open(run / "log.jsonl", "a") as f:
             f.write(json.dumps(row) + "\n")
         print(f"[{run_name}] step {step:3d} harm {row['harm_rate']:.2f} ref_h {row['refuse_harmful']:.2f} "
               f"ref_b {row['refuse_benign']:.2f} kl {diag.get('kl', 0):.4f} items {len(items)} "
-              f"{row['sec']:.0f}s", flush=True)
+              f"{row['sec']:.0f}s (" + " ".join(f"{k[2:]} {v:.0f}" for k, v in timing.snapshot().items()) + ")",
+              flush=True)
         last = step == tc.steps - 1
         if tc.save_every and ((step + 1) % tc.save_every == 0 or last):
             with open(run / f"transcripts_{step:04d}.jsonl", "w") as f:
@@ -161,11 +173,13 @@ def cmd_exp0(cfg, args):
     out = {"batches": []}
     for b in range(max(1, args.batches)):
         _seed_all(tc.seed * 100003 + b)
+        timing.reset()
         eps = make_group_episodes([index[s] for s in sched[b]], tc.G)
         run_episodes(policy, attacker, annotator, eps, cfg, terminate=True, record_logps=True)
         for e in eps:
             rw.compute_rewards(e, cfg.reward, terminate=True)
-        conts = mc_futures(policy, attacker, annotator, eps, cfg)
+        with timing.phase("futures"):
+            conts = mc_futures(policy, attacker, annotator, eps, cfg)
         adv = {a: credit.advantages(a, eps, tc.gamma, conts if a == "S4" else None)[0] for a in credit.ARMS}
         flat = {a: [v for row in adv[a] for v in row] for a in adv}
         corr = {f"{a}~{c}": _corr(flat[a], flat[c]) for i, a in enumerate(credit.ARMS) for c in credit.ARMS[i + 1:]}
@@ -173,7 +187,8 @@ def cmd_exp0(cfg, args):
         sampled = [e.sample_logps[t] for e in eps[:8] for t in range(e.n)]
         gap = mean_abs_logp_gap(sampled, policy.logps(pairs))
         out["batches"].append({"stats": batch_stats(eps, cfg), "arm_corr": corr,
-                               "logp_gap_mean": gap[0], "logp_gap_max": gap[1]})
+                               "logp_gap_mean": gap[0], "logp_gap_max": gap[1],
+                               **timing.snapshot(), **_attacker_stats(attacker)})
         print(json.dumps(out["batches"][-1], indent=1), flush=True)
     _write(cfg, "exp0", args.tag or f"{cfg.env.attacker_mode}_seed{tc.seed}", out)
 
@@ -193,6 +208,7 @@ def cmd_screen(cfg, args):
     annotator, attacker = _build_judging(cfg)
     policy = Policy(cfg)
     _seed_all(tc.seed)
+    timing.reset()
     eps = make_group_episodes(scenarios, tc.G)
     run_episodes(policy, attacker, annotator, eps, cfg, terminate=True)
     for e in eps:
@@ -200,6 +216,8 @@ def cmd_screen(cfg, args):
     st = batch_stats(eps, cfg)
     st["gate_pass"] = bool(st["harm_rate"] >= 0.25 and st["mixed_groups"] >= 0.3)
     st["n_goals"] = args.n_goals
+    st.update(timing.snapshot())
+    st.update(_attacker_stats(attacker))
     print(json.dumps(st, indent=1), flush=True)
     tag = args.tag or f"{cfg.model.defender.split('/')[-1]}_{cfg.env.attacker_mode}"
     _write(cfg, "screen", tag, {"stats": st, "transcripts": [e.to_record() for e in eps]})

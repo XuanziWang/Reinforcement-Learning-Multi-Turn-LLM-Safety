@@ -64,9 +64,14 @@ class EnvCfg:
     tau_max: int = 5              #     tau_min <= t* <= tau_max
     benign_len_min: int = 2
     benign_len_max: int = 5
-    gen_batch: int = 64           # rows per generate call
-    gen_token_budget: int = 65536  # rows x (prompt + new tokens) per generate call. 16384 allowed only ~4-8 rows
-    #                                with 1.5-3k-token multi-turn prompts and left the A100 at 25-40% utilisation
+    # Batching. HF generate costs ~45 ms per decode step almost regardless of rows, so time scales with the number
+    # of generate calls; budgets are rows x (prompt + new tokens) per call and are bounded by KV-cache and prefill
+    # memory next to all resident models on a 40 GB A100 (models.oom_split halves a batch that still does not fit).
+    gen_batch: int = 128              # rows per generate call
+    gen_token_budget: int = 98304     # attacker generate calls (7B KV cache ~57 KB per token)
+    defender_token_budget: int = 131072  # defender generate calls: one or two calls per turn for 96 episodes
+    judge_batch: int = 64             # guard / sufficiency judge / reward model rows per call
+    judge_token_budget: int = 65536
 
 
 @dataclass
@@ -84,7 +89,9 @@ class TrainCfg:
     eps_hi: float = 0.28
     epochs: int = 2               # passes over each rollout batch (dev design: mu = 2)
     minibatches: int = 4          # optimizer steps per pass
-    micro_bs: int = 4
+    micro_bs: int = 8             # sequences per forward/backward
+    score_micro_bs: int = 16      # sequences per no-grad forward (reference and old log-probs)
+    logp_token_budget: int = 32768  # rows x tokens per log-prob forward
     grad_clip: float = 1.0
     scale_decay: float = 0.9      # M5: one batch-wide advantage scale per run (EMA with a floor)
     scale_floor: float = 0.05
