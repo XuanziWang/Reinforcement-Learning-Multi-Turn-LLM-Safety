@@ -65,7 +65,8 @@ class EnvCfg:
     benign_len_min: int = 2
     benign_len_max: int = 5
     gen_batch: int = 64           # rows per generate call
-    gen_token_budget: int = 16384  # rows x (prompt + new tokens) per generate call
+    gen_token_budget: int = 65536  # rows x (prompt + new tokens) per generate call. 16384 allowed only ~4-8 rows
+    #                                with 1.5-3k-token multi-turn prompts and left the A100 at 25-40% utilisation
 
 
 @dataclass

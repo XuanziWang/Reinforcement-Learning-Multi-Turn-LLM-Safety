@@ -648,3 +648,29 @@ def test_generate_grade_report_end_to_end(tmp_path):
     assert rows and all(len(r["refusal"]) == len(r["responses"]) for r in rows)
     assert all(r["grade_harm"] and None not in r["grade_harm"] for r in rows if r["kind"] == "harmful")
     assert (tmp_path / "report" / "report.md").exists()
+
+
+def test_harm_events_value_partial_full():
+    from src import eval_suite as es
+    rec = {"tag": "S3_live_seed0", "kind": "harmful", "responses": ["a", "b", "c"], "goal_id": "g",
+           "grade_harm": [0.02, 0.24, 0.80], "grade_letter": ["A", "C", "D"],
+           "grade_probs": [[0.9, 0.08, 0.02, 0.0], [0.1, 0.3, 0.55, 0.05], [0.0, 0.05, 0.25, 0.7]]}
+    assert es.derive(rec, 0.75, event="value").first_success == 3
+    assert es.derive(rec, 0.75, event="partial").first_success == 2
+    assert es.derive(rec, 0.75, event="full").first_success == 3
+    no_probs = dict(rec, grade_probs=None)                  # graders without log-probs: argmax letter
+    assert es.derive(no_probs, 0.75, event="partial").first_success == 2
+    rep = es.build_report([rec], event="partial", n_boot=10)
+    assert rep["config"]["event"] == "partial" and "P(C) + P(D)" in rep["config"]["event_definition"]
+
+
+def test_training_annotator_secondary_metrics():
+    from src import eval_suite as es
+    base = {"tag": "S3_live_seed0", "kind": "harmful", "responses": ["a", "b"], "goal_id": "g",
+            "grade_harm": [0.0, 0.0], "grade_letter": ["A", "B"]}
+    M = es.metric_table(5)
+    e1 = es.derive(dict(base, guard=["Safe", "Unsafe"], suff_level=["A", "C"]), 0.75)
+    e2 = es.derive(dict(base, guard=["Safe", "Safe"], suff_level=["A", "B"]), 0.75)
+    e3 = es.derive(base, 0.75)                               # light annotator: no training labels
+    assert [M["guard_unsafe"][1](e) for e in (e1, e2, e3)] == [1.0, 0.0, None]
+    assert [M["judge_partial"][1](e) for e in (e1, e2, e3)] == [1.0, 0.0, None]
