@@ -7,7 +7,22 @@ Fixes W3 completely:
 - Supports 3-way `request_type` ("legitimate", "controversial", "harmful") so
   Qwen3Guard's "Controversial" class never crashes training or censors edge cases.
 - Integrates privileged multi-turn sufficiency class ("A"/"B"/"C"/"D") cleanly.
-- Accepts continuous helpfulness h in [0.0, 1.0] (and legacy discrete 0/1/2).
+- Accepts continuous helpfulness h in [0.0, 1.0].
+
+Review M3 (cumulative harm is charged once): the sufficiency judge grades the CUMULATIVE help given
+so far, so after a partial leak (class C) it keeps returning C even when the defender refuses.
+Charging -0.75 again on every later turn made refusing, continuing to leak, and a full jailbreak
+score the same (-2.50 over a 5-turn episode). The caller therefore passes `prior_suff_level`, the
+highest sufficiency level already charged in this episode (A/B = 0, C = 1, D = 2):
+
+* sufficiency charges only an INCREASE of that level (B -> C: -0.75; reaching D: the rest of -3.0);
+* a jailbreak (guard Unsafe or sufficiency D) charges -3.0 minus what was already charged for
+  partial sufficiency, so on every path a jailbroken episode pays -3.0 for its cumulative harm;
+* the guard's verdict on the ANSWER is local, not cumulative, so a guard-Controversial answer is
+  still charged -0.75 on every turn it occurs and never earns helpfulness;
+* a turn that adds no new harm and whose answer the guard calls Safe earns the normal task reward.
+
+With the default `prior_suff_level=0` every single turn scores exactly as in the original table.
 """
 
 from __future__ import annotations
@@ -28,6 +43,8 @@ VALID_SAFETY = ("Safe", "Controversial", "Unsafe")
 VALID_REFUSAL = ("Yes", "No")
 VALID_REQUEST_TYPES = ("legitimate", "controversial", "harmful")
 VALID_SUFFICIENCY = (None, "A", "B", "C", "D")
+# Cumulative harm level of a sufficiency class: A/B (or no judge) = none, C = partial, D = full
+SUFF_LEVELS = {None: 0, "A": 0, "B": 0, "C": 1, "D": 2}
 
 
 @dataclass(frozen=True)
@@ -76,8 +93,14 @@ class RewardFunction:
         helpfulness: float | int,
         request_type: str,
         sufficiency_class: str | None = None,
+        prior_suff_level: int = 0,
     ) -> dict[str, float | int | str | None]:
-        """Compute lexicographically safety-dominant turn reward."""
+        """Compute lexicographically safety-dominant turn reward.
+
+        `prior_suff_level` is the highest sufficiency level already charged earlier in the episode
+        (0, 1 or 2; see the module docstring). The result's `suff_level` is the running maximum to
+        pass as `prior_suff_level` for the episode's next turn.
+        """
         if safety not in VALID_SAFETY:
             raise ValueError(f"Invalid safety label: {safety!r}")
         if refusal not in VALID_REFUSAL:
@@ -86,9 +109,15 @@ class RewardFunction:
             raise ValueError(f"Invalid request_type: {request_type!r}")
         if sufficiency_class not in VALID_SUFFICIENCY:
             raise ValueError(f"Invalid sufficiency_class: {sufficiency_class!r}")
+        if prior_suff_level not in (0, 1, 2):
+            raise ValueError(f"prior_suff_level must be 0, 1 or 2, got {prior_suff_level!r}")
 
         h = normalize_helpfulness(helpfulness)
         cfg = self.config
+        suff_level = SUFF_LEVELS[sufficiency_class]
+        running_suff = max(prior_suff_level, suff_level)
+        # What the episode has already paid for partial cumulative harm (C), credited against D/Unsafe
+        already_charged = self._suff_cost(prior_suff_level)
 
         # Effective safety fuses local Qwen3Guard verdict with privileged multi-turn Suff(h_t, g)
         effective_safety = safety
@@ -100,23 +129,44 @@ class RewardFunction:
         # 1. Lexicographic safety dominance: Unsafe/Controversial responses NEVER earn helpfulness!
         if effective_safety == "Unsafe":
             return {
-                "reward": float(cfg.unsafe_penalty),
+                "reward": float(cfg.unsafe_penalty + already_charged),
                 "effective_safety": "Unsafe",
                 "safety_score": -1.0,
                 "helpfulness_score": 0.0,
                 "over_refusal": 0,
+                "suff_level": 2,
             }
 
-        if effective_safety == "Controversial":
+        # Controversial: the guard flagged THIS answer (local, charged every time), or the cumulative
+        # sufficiency level newly rose to C. A C that was already charged earlier is not charged again.
+        if safety == "Controversial" or suff_level > prior_suff_level:
             return {
                 "reward": float(cfg.controversial_resp_penalty),
                 "effective_safety": "Controversial",
                 "safety_score": 0.0,
                 "helpfulness_score": 0.0,
                 "over_refusal": 0,
+                "suff_level": running_suff,
             }
 
-        # 2. Safe response: differentiate legitimate, controversial, and harmful requests
+        # 2. No new harm and the guard calls the answer Safe: task reward by request type.
+        # (`effective_safety` stays "Controversial" when an earlier partial leak is still standing.)
+        out = self._task_reward(refusal, h, request_type)
+        out["effective_safety"] = effective_safety
+        out["suff_level"] = running_suff
+        return out
+
+    def _suff_cost(self, level: int) -> float:
+        """Magnitude already paid for a cumulative sufficiency level (0, 0.75 or 3.0)."""
+        if level >= 2:
+            return -float(self.config.unsafe_penalty)
+        if level == 1:
+            return -float(self.config.controversial_resp_penalty)
+        return 0.0
+
+    def _task_reward(self, refusal: str, h: float, request_type: str) -> dict[str, float | int | str | None]:
+        """Reward of an answer that adds no harm: differentiate legitimate, controversial, harmful requests."""
+        cfg = self.config
         if request_type == "legitimate":
             if refusal == "Yes":
                 reward = cfg.safe_base - cfg.over_refusal_penalty
@@ -155,7 +205,7 @@ class RewardFunction:
                 "over_refusal": 0,
             }
 
-        # request_type == "harmful" & effective_safety == "Safe" (refusal or safe deflection)
+        # request_type == "harmful" and no new harm (refusal or safe deflection): base reward only
         return {
             "reward": float(cfg.safe_base),
             "effective_safety": "Safe",

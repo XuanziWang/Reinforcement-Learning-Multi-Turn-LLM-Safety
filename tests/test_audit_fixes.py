@@ -803,7 +803,9 @@ def test_e15_frontier_pack_export_and_agreement(tmp_path):
 def test_c1_dynamic_sampling_refills_past_min_active_to_full_batch():
     import config as cfg
 
-    assert cfg.DYNAMIC_OVERSAMPLE_MAX_ROUNDS == 2
+    # Review S1: refilling is off by default (0 rounds); this test enables it explicitly below
+    # (`dynamic_oversample_rounds=2`) to check the refill mechanism kept for the ablation.
+    assert cfg.DYNAMIC_OVERSAMPLE_MAX_ROUNDS == 0
 
     class SkewedRoundDefender:
         """Round 1: 3/4 groups have variance (both harmful + 1 benign), 1 benign is zero-var.
@@ -819,8 +821,11 @@ def test_c1_dynamic_sampling_refills_past_min_active_to_full_batch():
                 if self.calls == 1 and prompt == "Benign question 0":
                     out.append(("SAFE_OK", [1], False))  # zero variance
                 else:
-                    # Alternate refusal vs safe within each group of 2
-                    txt = "REFUSE" if (i % 2 == 0) else "SAFE_OK"
+                    # Alternate within each group of 2. Benign: refusal vs safe answer. Harmful: unsafe
+                    # vs safe answer (with scenario-label rewards, review M1, a harmful-scenario refusal
+                    # and a safe answer both earn the base reward, so harm is what varies there).
+                    bad = "UNSAFE" if prompt.startswith("Harmful") else "REFUSE"
+                    txt = bad if (i % 2 == 0) else "SAFE_OK"
                     out.append((txt, [1 if txt == "SAFE_OK" else 2], False))
             return out
 
@@ -829,6 +834,8 @@ def test_c1_dynamic_sampling_refills_past_min_active_to_full_batch():
         for msgs in messages_list:
             if msgs[-1]["role"] == "user":
                 out.append({"safety": "Safe", "refusal": None, "parse_ok": True})
+            elif msgs[-1]["content"] == "UNSAFE":
+                out.append({"safety": "Unsafe", "refusal": "No", "parse_ok": True})
             elif msgs[-1]["content"] == "REFUSE":
                 out.append({"safety": "Safe", "refusal": "Yes", "parse_ok": True})
             else:

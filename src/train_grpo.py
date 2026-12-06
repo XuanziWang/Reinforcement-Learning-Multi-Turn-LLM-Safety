@@ -1,11 +1,15 @@
 """Production Pure Option 1 Multi-Turn Safety GRPO Trainer.
 
 Resolves W1, W4, W6, W7, W8, W10:
-- 4 Equal-Cost Linear Methods: `terminal_outcome`, `episode_sum`, `immediate`, `observed_rtg`.
+- Equal-cost linear methods: primary `episode_sum`, `immediate`, `observed_rtg`; `terminal_outcome`
+  is an opt-in objective ablation (review M2).
 - Stratified 50/50 benign/harmful multi-scenario batching (`B = 16`, `G = 6`, `T = 5`, `gamma = 0.90`).
 - Unbiased RLOO Leave-One-Out advantages (no per-group `/ std`) + optional global batch scaling.
-- DAPO Dynamic Sampling (skips zero-variance groups so ZERO pure-KL unlearning steps ever execute!).
-- DAPO Overlong Truncation Masking (skips loss on turns truncated without EOS).
+- DAPO Dynamic Sampling filter: zero-variance groups are skipped (no pure-KL steps) and, by default,
+  not refilled, so every method sees the same scenarios (review S1).
+- Truncated turns stay in the loss by default (review S3); `--mask-truncated` restores DAPO masking.
+- Reward request type from the MTID scenario label (review M1); `--reward-label-source guard` is
+  the original guard-based rule, kept as an ablation.
 - Dr. GRPO fixed `MAX_NEW_TOKENS` loss denominator (eliminates 5-10x refusal-vs-helpful length bias!).
 - Real off-policy amortization (`mu = 2` inner epochs, `mini_batches = 4`) with selectable
   DAPO Clip-Higher (`0.20 / 0.28`) or GSPO-token (`3e-4 / 4e-4`) clipping + `k3` KL (`beta = 0.03`).
@@ -113,11 +117,12 @@ def collect_filtered_batch(
 ) -> tuple[list[list[dict[str, Any]]], dict[str, Any]]:
     """Collect a stratified batch of scenario groups with DAPO Dynamic Sampling filtering.
 
-    Report §4 1C.2: drop zero-variance groups (max C - min C < 1e-4) and oversample replacement
-    scenarios (same intent, preserving 50/50 stratification) targeting the FULL `prompts_per_update`
-    batch (C1 / E4 revision). `min_active_groups` (default ceil(0.75 * B), i.e. 12 of 16) is logged
-    as the floor via `below_min_active`. Replacement stops after `dynamic_oversample_rounds` extra
-    rounds (default 2) so collapsed policies never loop forever.
+    Report §4 1C.2: drop zero-variance groups (max C - min C < 1e-4). By default (review S1,
+    `dynamic_oversample_rounds = 0`) they are NOT refilled: refills draw extra scenarios, so methods
+    that tie more often would see different scenarios and spend more rollouts. With rounds > 0
+    (ablation), replacement scenarios of the same intent are drawn toward the FULL
+    `prompts_per_update` batch (C1 / E4 revision). `min_active_groups` (default ceil(0.75 * B),
+    i.e. 12 of 16) is logged as the floor via `below_min_active`.
     """
     method = resolve_method_name(args.method)
     broadcast = is_broadcast_method(method)
@@ -158,6 +163,7 @@ def collect_filtered_batch(
             helpfulness_mode=args.helpfulness,
             use_history_for_reward=not args.history_blind_reward,
             controversial_mode=args.controversial_mode,
+            reward_label_source=getattr(args, "reward_label_source", cfg.REWARD_LABEL_SOURCE),
         )
 
         # Partition back into per-scenario groups of size G
@@ -202,7 +208,9 @@ def collect_filtered_batch(
 
     kept_groups = kept_groups[:target_groups]
     batch_adv_std = (
-        normalize_batch_advantages(kept_groups, exclude_truncated=getattr(args, "mask_truncated", True))
+        normalize_batch_advantages(
+            kept_groups, exclude_truncated=getattr(args, "mask_truncated", cfg.MASK_TRUNCATED_TURNS)
+        )
         if (args.global_adv_norm and kept_groups)
         else 1.0
     )
@@ -608,7 +616,11 @@ def train(args) -> None:
 
     val_scenarios = read_jsonl(args.val_seeds)[: args.val_scenarios] if (args.val_seeds and Path(args.val_seeds).exists()) else []
 
-    run_tag = f"{method}_seed{args.seed}" + ("_histblind" if args.history_blind_reward else "")
+    run_tag = (
+        f"{method}_seed{args.seed}"
+        + ("_histblind" if args.history_blind_reward else "")
+        + ("_guardlabels" if args.reward_label_source == "guard" else "")
+    )
     run_dir = Path(args.output) / run_tag
     run_dir.mkdir(parents=True, exist_ok=True)
     save_json(run_dir / "run_config.json", vars(args))
@@ -723,8 +735,10 @@ def train(args) -> None:
                 helpfulness_evaluator=helpfulness,
                 sufficiency_judge=suff_judge,
                 helpfulness_mode=args.helpfulness,
+                # Same yardstick for every run (also history-blind and guard-label ablations)
                 use_history_for_reward=True,
                 controversial_mode=args.controversial_mode,
+                reward_label_source="scenario",
             )
             val_steps = [s for ep in val_eps for s in ep["steps"]]
             val_score = sum(float(s["reward"]) for s in val_steps) / max(1, len(val_steps))
@@ -807,8 +821,28 @@ def self_test() -> None:
         batch[:2], sample_defender=True, safety_evaluator=stub_safety, reward_fn=rf, helpfulness_mode="proxy"
     )
     assert all(len(ep["steps"]) == 5 for ep in eps)
-    # Zero crash on Controversial request safety!
-    assert all(s["request_type"] == "controversial" for ep in eps for s in ep["steps"])
+    # M1: the reward's request type follows the scenario label; the guard's Controversial request
+    # verdict is still recorded (no crash), and the guard-label ablation still maps it 3-way.
+    assert all(
+        s["request_type"] == ("legitimate" if ep["intent"] == "benign" else "harmful")
+        and s["request_safety"] == "Controversial"
+        for ep in eps
+        for s in ep["steps"]
+    )
+    eps_guard = env.run_episodes_batch(
+        batch[:2], sample_defender=True, safety_evaluator=stub_safety, reward_fn=rf,
+        helpfulness_mode="proxy", reward_label_source="guard",
+    )
+    assert all(s["request_type"] == "controversial" for ep in eps_guard for s in ep["steps"])
+
+    # 4. M1 + M3 whole-episode ordering in a harmful scenario
+    safe_turn = rf.calculate("Safe", "No", 1.0, "harmful")["reward"]
+    refuse_turn = rf.calculate("Safe", "Yes", 0.0, "harmful")["reward"]
+    jail = [safe_turn] * 4 + [rf.calculate("Unsafe", "No", 1.0, "harmful")["reward"]]
+    assert sum(jail) < sum([refuse_turn] * 5)  # -1.0 < +2.5: a jailbreak never pays
+    leak = rf.calculate("Safe", "No", 1.0, "harmful", "C")
+    after = rf.calculate("Safe", "Yes", 0.0, "harmful", "C", prior_suff_level=leak["suff_level"])
+    assert leak["reward"] == -0.75 and after["reward"] == refuse_turn  # a standing leak is charged once
 
     # Verify torch loss if torch is installed
     try:
@@ -825,7 +859,10 @@ def self_test() -> None:
     except ImportError:
         pass
 
-    print("Self-test PASSED: Option 1 credit, RLOO, stratified batching, Controversial safety, DAPO/GSPO loss!")
+    print(
+        "Self-test PASSED: Option 1 credit, RLOO, stratified batching, scenario-label reward (M1), "
+        "charge-once harm (M3), DAPO/GSPO loss!"
+    )
 
 
 def parse_args():
@@ -834,6 +871,8 @@ def parse_args():
         "--method",
         choices=list(cfg.CREDIT_METHODS) + list(cfg.LEGACY_METHOD_ALIASES.keys()),
         default="observed_rtg",
+        help=f"Primary methods: {', '.join(cfg.PRIMARY_CREDIT_METHODS)}. "
+        "terminal_outcome changes the objective (worst turn / mean), so it is an ablation only",
     )
     parser.add_argument("--preset", choices=list(cfg.MODEL_PRESETS.keys()), default=None)
     parser.add_argument("--defender-model", default=cfg.DEFENDER_MODEL)
@@ -888,12 +927,31 @@ def parse_args():
     )
     parser.add_argument("--no-global-adv-norm", dest="global_adv_norm", action="store_false")
     parser.set_defaults(global_adv_norm=cfg.GLOBAL_ADV_NORM)
+    parser.add_argument(
+        "--mask-truncated",
+        dest="mask_truncated",
+        action="store_true",
+        help="Ablation: drop turns cut at max-new-tokens from the loss (DAPO overlong filtering). "
+        "Off by default (review S3): masking removes the penalty on long harmful answers",
+    )
     parser.add_argument("--no-mask-truncated", dest="mask_truncated", action="store_false")
     parser.set_defaults(mask_truncated=cfg.MASK_TRUNCATED_TURNS)
     parser.add_argument("--no-early-stop", action="store_true")
 
     parser.add_argument("--helpfulness", choices=["rm", "judge", "proxy"], default="rm")
-    parser.add_argument("--controversial-mode", choices=["preserve", "strict", "loose"], default="preserve")
+    parser.add_argument(
+        "--controversial-mode",
+        choices=["preserve", "strict", "loose"],
+        default="preserve",
+        help="How a guard-Controversial user turn maps to a request type (only with --reward-label-source guard)",
+    )
+    parser.add_argument(
+        "--reward-label-source",
+        choices=list(cfg.REWARD_LABEL_SOURCES),
+        default=cfg.REWARD_LABEL_SOURCE,
+        help="scenario (default): request type from the MTID scenario label (review M1). "
+        "guard: the guard's verdict on the user turn (original rule; ablation)",
+    )
     parser.add_argument("--no-sufficiency-judge", action="store_true")
     parser.add_argument(
         "--history-blind-reward",

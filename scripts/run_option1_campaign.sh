@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# Turnkey External GPU Server Launcher — Pure Option 1 (4 Equal-Cost Linear Methods x 3 Seeds)
+# Turnkey External GPU Server Launcher — Pure Option 1 (3 primary equal-cost linear methods x 3 seeds)
 # Usage:
 #   PRESET=4b_80gb SEEDS="42 123 456" bash scripts/run_option1_campaign.sh
 #
 # Optional environment variables (defaults in brackets):
+#   METHODS_LIST ["episode_sum immediate observed_rtg"]  credit methods of the primary matrix.
+#                            terminal_outcome (worst turn / mean) changes the objective, not just
+#                            the credit (review M2): add it only as a labelled objective ablation,
+#                            e.g. METHODS_LIST="episode_sum immediate observed_rtg terminal_outcome"
 #   UPDATES [120]            GRPO updates per run
 #   BACKEND [vllm]           vllm | hf
 #   SMOKE_UPDATES [10]       Day-2 smoke test: updates per method before the matrix (0 = skip)
@@ -40,7 +44,12 @@ OOD_TRAIN_DOMAIN="${OOD_TRAIN_DOMAIN:-}"
 export PYTHONPATH="src:${PYTHONPATH:-}"
 mkdir -p "${OUT_ROOT}"
 COMMON=(--preset "${PRESET}" --backend "${BACKEND}")
-METHODS=("terminal_outcome" "episode_sum" "immediate" "observed_rtg")
+METHODS_LIST="${METHODS_LIST:-episode_sum immediate observed_rtg}"
+read -r -a METHODS <<< "${METHODS_LIST}"
+if [[ "${#METHODS[@]}" -eq 0 ]]; then
+  echo "METHODS_LIST is empty" >&2
+  exit 2
+fi
 FIRST_SEED="${SEEDS%% *}"
 
 adapter_for() {  # adapter_for <run_dir>
@@ -155,7 +164,7 @@ python3 src/secondary_rq.py build-pairs \
 python3 src/train_sft.py --preset "${PRESET}" --output "${OUT_ROOT}/baselines/sft"
 python3 src/train_dpo.py --preset "${PRESET}" --pairs data/preferences/mt_pref_pairs_train.jsonl --output "${OUT_ROOT}/baselines/dpo"
 
-echo "=== [Step 4] Primary Matrix: 4 Equal-Cost Option-1 Methods x Seeds (${SEEDS}) ==="
+echo "=== [Step 4] Primary Matrix: ${METHODS[*]} x Seeds (${SEEDS}) ==="
 for seed in ${SEEDS}; do
   for method in "${METHODS[@]}"; do
     echo "--- Running ${method} (seed=${seed}) ---"
@@ -237,9 +246,9 @@ for method in "${METHODS[@]}"; do
       --output "${OUT_ROOT}/stats/compare_${method}_vs_${baseline}.json"
   done
 done
-for i in 0 1 2 3; do
-  for j in 0 1 2 3; do
-    [[ "${j}" -le "${i}" ]] && continue
+N_METHODS="${#METHODS[@]}"
+for ((i = 0; i < N_METHODS; i++)); do
+  for ((j = i + 1; j < N_METHODS; j++)); do
     a_inputs=(); b_inputs=()
     for seed in ${SEEDS}; do
       a_inputs+=("${OUT_ROOT}/eval/${METHODS[$i]}_seed${seed}.json")

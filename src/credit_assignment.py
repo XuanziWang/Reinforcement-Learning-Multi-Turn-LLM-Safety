@@ -1,11 +1,13 @@
 """Pure Option 1 credit assignment, unbiased RLOO advantages, and stratified batch sampling.
 
 Fixes W1, W5, W7:
-- Cleanly separates 4 equal-cost linear rollout credit strategies at T=5, gamma=0.90:
-    1. `terminal_outcome`: absorbing episode-level worst-case safety / mean safe return broadcast.
-    2. `episode_sum`: undiscounted sum_t r_t broadcast (isolates past-reward causal leak).
-    3. `immediate`: myopic immediate reward r_t (gamma = 0).
-    4. `observed_rtg`: causal discounted return-to-go sum_{k>=t} gamma^{k-t} r_k.
+- Cleanly separates equal-cost linear rollout credit strategies at T=5, gamma=0.90.
+  Primary matrix (config.PRIMARY_CREDIT_METHODS; Monte Carlo RTG is a documented limitation):
+    1. `episode_sum`: undiscounted sum_t r_t broadcast (isolates past-reward causal leak).
+    2. `immediate`: myopic immediate reward r_t (gamma = 0).
+    3. `observed_rtg`: causal discounted return-to-go sum_{k>=t} gamma^{k-t} r_k.
+  Objective ablation (review item M2: it changes the objective, not just the credit):
+    - `terminal_outcome`: absorbing episode-level worst-case safety / mean safe return broadcast.
 - Replaces biased small-G `(x - mean) / std(unbiased=False)` with unbiased RLOO Leave-One-Out
   advantages (`Dr. GRPO` App. A + `RLOO` §2.3) + optional global batch-level scaling (`VinePPO` App. C.2).
 - Handles variable-horizon episodes cleanly (no crash on absorbing-jailbreak early stops!).
