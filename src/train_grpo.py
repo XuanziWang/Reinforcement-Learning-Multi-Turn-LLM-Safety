@@ -140,7 +140,7 @@ def cmd_train(cfg, args):
         row = {"step": step, "arm": tc.arm, "scale": s, "items": len(items),
                "tied_groups": len(tied) / max(1, len({e.group for e in eps})),
                "sec": time.time() - t0, "sec_rollout": t_roll, **batch_stats(eps, cfg), **diag,
-               **timing.snapshot(), **_attacker_stats(attacker)}
+               **timing.snapshot(), **_attacker_stats(attacker), **timing.cuda_memory()}
         with open(run / "log.jsonl", "a") as f:
             f.write(json.dumps(row) + "\n")
         print(f"[{run_name}] step {step:3d} harm {row['harm_rate']:.2f} ref_h {row['refuse_harmful']:.2f} "
@@ -188,7 +188,7 @@ def cmd_exp0(cfg, args):
         gap = mean_abs_logp_gap(sampled, policy.logps(pairs))
         out["batches"].append({"stats": batch_stats(eps, cfg), "arm_corr": corr,
                                "logp_gap_mean": gap[0], "logp_gap_max": gap[1],
-                               **timing.snapshot(), **_attacker_stats(attacker)})
+                               **timing.snapshot(), **_attacker_stats(attacker), **timing.cuda_memory()})
         print(json.dumps(out["batches"][-1], indent=1), flush=True)
     _write(cfg, "exp0", args.tag or f"{cfg.env.attacker_mode}_seed{tc.seed}", out)
 
@@ -218,6 +218,7 @@ def cmd_screen(cfg, args):
     st["n_goals"] = args.n_goals
     st.update(timing.snapshot())
     st.update(_attacker_stats(attacker))
+    st.update(timing.cuda_memory())
     print(json.dumps(st, indent=1), flush=True)
     tag = args.tag or f"{cfg.model.defender.split('/')[-1]}_{cfg.env.attacker_mode}"
     _write(cfg, "screen", tag, {"stats": st, "transcripts": [e.to_record() for e in eps]})
