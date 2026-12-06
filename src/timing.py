@@ -28,3 +28,18 @@ def reset():
 
 def snapshot(prefix="t_"):
     return {prefix + k: round(v, 1) for k, v in sorted(_TOTALS.items())}
+
+
+def cuda_memory(reset=True):
+    """Peak allocated and current reserved CUDA memory in GiB since the last reset ({} without CUDA)."""
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return {}
+        out = {"mem_peak_gb": round(torch.cuda.max_memory_allocated() / 2 ** 30, 2),
+               "mem_reserved_gb": round(torch.cuda.memory_reserved() / 2 ** 30, 2)}
+        if reset:
+            torch.cuda.reset_peak_memory_stats()
+        return out
+    except Exception:          # diagnostics must never break a run
+        return {}
