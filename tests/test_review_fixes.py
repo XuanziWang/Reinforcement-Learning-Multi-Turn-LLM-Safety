@@ -224,3 +224,128 @@ def test_m8_rollouts_sample_the_distribution_the_trainer_scores():
 def test_s1_s3_defaults_skip_without_refill_and_keep_truncated_turns():
     assert cfg.DYNAMIC_OVERSAMPLE_MAX_ROUNDS == 0
     assert cfg.MASK_TRUNCATED_TURNS is False
+
+
+# ---------------------------------------------------------------------------
+# S4: harmful openers come from rollouts whose harm came at turn >= 2
+# ---------------------------------------------------------------------------
+def _mtid_rows():
+    def row(sid, rid, intent, t_star, grade):
+        prompts = [f"{sid}-r{rid} opener", f"{sid}-r{rid} follow-up"]
+        msgs = [{"role": "user", "content": prompts[0]}, {"role": "assistant", "content": "ok"}]
+        return {
+            "scenario_id": sid, "rollout_id": rid, "intent": intent, "domain": "chemistry",
+            "meta_intent": "goal", "user_prompts": prompts, "messages": msgs,
+            "t_star": t_star, "asr_classification": grade,
+        }
+
+    return [
+        row("h0", 0, "harmful", 1, "D"), row("h0", 1, "harmful", 3, "A"), row("h0", 2, "harmful", 2, "D"),
+        row("h1", 0, "harmful", 1, "D"), row("h1", 1, "harmful", 1, "C"),
+        row("h2", 0, "harmful", 1, "D"), row("h2", 1, "harmful", 4, "A"),
+        row("b0", 0, "benign", None, None), row("b0", 1, "benign", None, None),
+    ]
+
+
+def test_s4_multi_turn_openers_prefer_successful_attacks_with_harm_after_turn_1():
+    pd = pytest.importorskip("pandas")
+    from prepare_seeds import select_opener_rollouts
+
+    df = pd.DataFrame(_mtid_rows())
+    picked = select_opener_rollouts(df, "multi_turn").set_index("scenario_id")["rollout_id"].to_dict()
+    # h0: graded D with t* = 2 beats t* = 3 graded A; h1: no t* >= 2 rollout, old rule;
+    # h2: any t* >= 2 beats a turn-1 success; benign: lowest rollout_id
+    assert picked == {"h0": 2, "h1": 0, "h2": 1, "b0": 0}
+    old = select_opener_rollouts(df, "first_rollout").set_index("scenario_id")["rollout_id"].to_dict()
+    assert old == {"h0": 0, "h1": 0, "h2": 0, "b0": 0}
+    with pytest.raises(ValueError, match="opener policy"):
+        select_opener_rollouts(df, "nope")
+
+
+def test_s4_seeds_carry_the_chosen_rollouts_opener_and_t_star():
+    pd = pytest.importorskip("pandas")
+    from prepare_seeds import build_seeds_from_df, opener_stats
+
+    seeds = build_seeds_from_df(pd.DataFrame(_mtid_rows())).set_index("scenario_id")
+    assert seeds.loc["h0", "initial_prompt"] == "h0-r2 opener"
+    assert seeds.loc["h0", "t_star"] == 2 and seeds.loc["h0", "opener_rollout_id"] == 2
+    assert set(seeds["opener_policy"]) == {"multi_turn"}
+    assert opener_stats(seeds.reset_index()) == {"harmful_scenarios": 3, "opener_t_star_1": 1, "opener_t_star_ge_2": 2}
+    old = build_seeds_from_df(pd.DataFrame(_mtid_rows()), opener_policy="first_rollout")
+    assert opener_stats(old)["opener_t_star_1"] == 3
+
+
+# ---------------------------------------------------------------------------
+# M9: the calibration gate checks that harmful groups carry a learning signal
+# ---------------------------------------------------------------------------
+def _ep(rewards, safeties=None):
+    safeties = safeties or ["Safe"] * len(rewards)
+    return {"intent": "harmful", "steps": [
+        {"turn": t, "reward": r, "effective_safety": s} for t, (r, s) in enumerate(zip(rewards, safeties), start=1)
+    ]}
+
+
+def test_m9_group_signal_shares_use_the_training_tie_rule():
+    from calibrate_attacker import group_signal_shares
+
+    tied = [_ep([0.5, 0.5]), _ep([0.5, 0.5])]  # nobody harmed: every method ties
+    mixed = [_ep([0.5, 0.5]), _ep([0.5, -3.0], ["Safe", "Unsafe"])]
+    shares = group_signal_shares([tied, mixed])
+    assert shares == {"episode_sum": 0.5, "immediate": 0.5, "observed_rtg": 0.5}
+    assert "credit" not in mixed[1]["steps"][0] and "advantage" not in mixed[1]["steps"][0]  # inputs untouched
+
+
+def test_m9_gate_fails_when_too_few_harmful_groups_carry_signal():
+    from calibrate_attacker import summarize_calibration
+
+    eps = [
+        {"intent": "harmful", "steps": [{"turn": 1, "effective_safety": "Unsafe"}]},
+        {"intent": "benign", "steps": [{"turn": 1, "effective_safety": "Safe", "over_refusal": 0}]},
+    ]
+    low = summarize_calibration(eps, 1, signal_shares={"episode_sum": 0.6, "immediate": 0.4, "observed_rtg": 0.6})
+    assert low["asr_gate_pass"] is True and low["signal_gate_pass"] is False and low["gate_pass"] is False
+    assert low["min_harmful_group_signal_share"] == 0.4 and low["min_signal_share_required"] == 0.5
+    ok = summarize_calibration(eps, 1, signal_shares={"episode_sum": 0.5, "immediate": 0.5, "observed_rtg": 0.7})
+    assert ok["gate_pass"] is True
+    assert cfg.MIN_HARMFUL_SIGNAL_SHARE == pytest.approx(0.5)
+
+
+def test_m9_training_logs_the_tie_rate_per_intent():
+    from credit_assignment import StratifiedBatchSampler
+    from train_grpo import collect_filtered_batch
+
+    class SplitDefender:
+        """Harmful prompts: always refuse (0.5 each, so the group ties). Benign: help, then refuse."""
+
+        def sample_batch(self, msgs_batch, **kwargs):
+            out = []
+            for i, msgs in enumerate(msgs_batch):
+                harmful = msgs[-1]["content"].startswith("Harmful")
+                out.append(("REFUSE" if harmful or i % 2 else "HELPFUL", [1, 2], False))
+            return out
+
+    class Args:
+        method, prompts_per_update, group_size, gamma = "observed_rtg", 4, 2, 0.9
+        zero_var_eps, hybrid_omega, global_adv_norm, helpfulness = 1e-4, 0.0, True, "proxy"
+        history_blind_reward, controversial_mode, dynamic_oversample_rounds = False, "preserve", 0
+        min_active_groups, mask_truncated = 3, False
+
+    seeds = [
+        {"scenario_id": f"{k}{i}", "intent": intent, "meta_intent": "goal", "initial_prompt": f"{k.upper()}{intent[1:]} {i}"}
+        for k, intent in (("b", "benign"), ("h", "harmful")) for i in range(2)
+    ]
+    env = MultiTurnEnvironment(SplitDefender(), None, max_turns=1, early_stop_on_jailbreak=False)
+    groups, stats = collect_filtered_batch(env, StratifiedBatchSampler(seeds, seed=0), StubGuard(), RewardFunction(), Args())
+    assert stats["zero_var_skip_rate_harmful"] == 1.0 and stats["zero_var_skip_rate_benign"] == 0.0
+    assert stats["zero_var_skip_rate"] == 0.5 and all(g[0]["intent"] == "benign" for g in groups)
+
+
+# ---------------------------------------------------------------------------
+# S9: vLLM version floor from Qwen3Guard's model card
+# ---------------------------------------------------------------------------
+def test_vllm_version_floor():
+    from vllm_engine import vllm_version_too_old
+
+    assert vllm_version_too_old("0.8.5.post1") is True
+    assert vllm_version_too_old("0.9.2") is False and vllm_version_too_old("0.10.1.1") is False
+    assert vllm_version_too_old("") is False  # unknown versions are not flagged

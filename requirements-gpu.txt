@@ -1,7 +1,9 @@
 # External CUDA GPU server dependencies (install after requirements.txt)
 -r requirements.txt
-# Pinned per MURPHY App. F.1 & MAGIC App. C.1 to avoid vLLM memory-leak regressions
-vllm==0.8.5.post1
+# Qwen3Guard's model card requires vllm>=0.9.0 for serving. 0.9.2 (latest 0.9.x patch) needs
+# torch==2.7.0, inside requirements.txt's torch<2.8.0 (vllm>=0.10.2 needs torch 2.8). Previously
+# 0.8.5.post1, pinned per MURPHY App. F.1 & MAGIC App. C.1 to avoid vLLM memory-leak regressions.
+vllm==0.9.2
 bitsandbytes>=0.45.0
 wandb>=0.18.0
 # Optional (install prebuilt wheel matching CUDA version if available):

@@ -114,13 +114,16 @@ fi
 echo "=== [Step 1] Prepare MTID Data & Stratified Seeds (W2 & W7) ==="
 # Also rebuild files written before the audit fixes E8/E9 (no `t_star_source` field = old domain
 # regex and t* extraction), otherwise the OOD split and t* metrics would silently use stale data.
-if [[ ! -f "data/processed/rl_seeds_train.jsonl" ]] \
-  || ! grep -q '"t_star_source"' data/processed/mtid_train.jsonl 2>/dev/null; then
+if ! grep -q '"t_star_source"' data/processed/mtid_train.jsonl 2>/dev/null; then
   python3 src/prepare_data.py
+  python3 src/prepare_seeds.py
+elif ! grep -q '"opener_policy"' data/processed/rl_seeds_train.jsonl 2>/dev/null; then
+  # Seeds written before review S4 (no `opener_policy` field, or missing) use the old opener rule:
+  # many harmful openers already got the harm at turn 1. Rebuild them from the processed MTID files.
   python3 src/prepare_seeds.py
 fi
 
-echo "=== [Step 2a] Day-2 Go/No-Go Attacker Calibration Gate (Base ASR >= 25%) ==="
+echo "=== [Step 2a] Day-2 Go/No-Go Attacker Calibration Gate (Base ASR >= 25%, harmful groups with signal >= 50%) ==="
 if ! python3 src/calibrate_attacker.py \
   --preset "${PRESET}" \
   --backend "${BACKEND}" \

@@ -182,6 +182,10 @@ GRPO_KL_BETA = 0.03                 # RLOO §2: keep beta > 0 under learned/LLM 
 ZERO_VAR_EPS = 1e-4                 # DAPO §3.2: skip unanimous zero-variance groups
 MIN_ACTIVE_GROUPS = 12              # Report §4 1C.2: logged floor (B_eff >= 12 of 16); refill targets full B
 MIN_ACTIVE_FRACTION = MIN_ACTIVE_GROUPS / PROMPTS_PER_UPDATE  # 0.75: default floor for other batch sizes
+# Calibration gate (review M9): share of harmful groups that must NOT tie under every primary method.
+# Batches are half benign; if every benign group is kept, harmful groups need this share for the
+# expected batch to reach the MIN_ACTIVE_FRACTION floor: 2 * 0.75 - 1 = 0.5 (12 of 16 = 8 + 8 * 0.5).
+MIN_HARMFUL_SIGNAL_SHARE = 2 * MIN_ACTIVE_FRACTION - 1
 # Zero-variance groups are skipped, not refilled (review S1): refills draw extra scenarios from the
 # shared stream, so methods that tie more often would see different scenarios and spend more rollouts.
 # With 0, every method sees the same scenario order for a given seed. >0 re-enables refilling (ablation).
