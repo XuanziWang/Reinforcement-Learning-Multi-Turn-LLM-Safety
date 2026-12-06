@@ -3,6 +3,8 @@
 Sampling always passes a complete GenerationConfig, so nothing is inherited from a model's generation_config
 (Qwen models default to top_k=20 / repetition penalties; review fix M8).
 """
+import os
+
 import torch
 from transformers import (AutoModelForCausalLM, AutoModelForSequenceClassification, AutoTokenizer, GenerationConfig)
 
@@ -12,6 +14,9 @@ def pick_device(name=None):
         return torch.device(name)
     if torch.cuda.is_available():
         return torch.device("cuda")
+    if os.environ.get("RLSAFETY_REQUIRE_CUDA") == "1":   # set on GPU machines by scripts/bench_setup.sh
+        raise RuntimeError("RLSAFETY_REQUIRE_CUDA=1 but torch cannot use CUDA; put the NVIDIA driver's libcuda.so.1 "
+                           "directory (e.g. /usr/local/nvidia/lib64) on LD_LIBRARY_PATH or fix the torch build")
     if torch.backends.mps.is_available():
         return torch.device("mps")
     return torch.device("cpu")

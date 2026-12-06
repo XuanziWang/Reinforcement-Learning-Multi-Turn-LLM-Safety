@@ -53,6 +53,23 @@ export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 export PIP_NO_INPUT=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONUNBUFFERED=1 HF_HUB_DISABLE_IMPLICIT_TOKEN=1
 log "bench setup of $REPO_DIR on $(hostname)"
 
+# NVIDIA driver. Containers (e.g. Kubernetes devpods) mount the real driver under /usr/local/nvidia and set
+# LD_LIBRARY_PATH only in the container's own environment, which ssh sessions do not inherit. The loader then finds
+# a stub libcuda.so.1 and torch silently runs on CPU ("CUDA driver is a stub library"). Put the driver first.
+NV_LIB="" NV_BIN=""
+for d in ${NVIDIA_LIB_DIRS:-/usr/local/nvidia/lib64 /usr/local/nvidia/lib}; do
+  if [ -e "$d/libcuda.so.1" ]; then NV_LIB="${NV_LIB:+$NV_LIB:}$d"; fi
+done
+if [ -x /usr/local/nvidia/bin/nvidia-smi ]; then NV_BIN=/usr/local/nvidia/bin; fi
+if [ -n "$NV_LIB" ]; then export LD_LIBRARY_PATH="$NV_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; fi
+if [ -n "$NV_BIN" ]; then export PATH="$NV_BIN:$PATH"; fi
+# A GPU is present if a device node exists, even when nvidia-smi is not on PATH or cannot load its library.
+HAVE_NVIDIA=0
+if ls /dev/nvidia[0-9]* >/dev/null 2>&1 || { command -v nvidia-smi >/dev/null && nvidia-smi -L >/dev/null 2>&1; }; then
+  HAVE_NVIDIA=1
+fi
+log "[gpu] NVIDIA GPU present: $HAVE_NVIDIA; driver libraries: ${NV_LIB:-system default}"
+
 # ----------------------------------------------------------------------------- 1. venv
 VENV="$REPO_DIR/.venv"
 PY="$VENV/bin/python"
@@ -125,20 +142,24 @@ ENV_FILE="$VENV/bench_env.sh"
 cat > "$ENV_FILE" <<EOF
 # Written by scripts/bench_setup.sh on $(date '+%F %T'). Source before running jobs:  . "$ENV_FILE"
 export VIRTUAL_ENV="$VENV"
-export PATH="$VENV/bin:\$PATH"
+export PATH="$VENV/bin:${NV_BIN:+$NV_BIN:}\$PATH"
 export HF_HOME="$HF_HOME"
 export HF_HUB_DISABLE_IMPLICIT_TOKEN=1
 export TOKENIZERS_PARALLELISM=false
 export PYTHONUNBUFFERED=1
 EOF
+if [ -n "$NV_LIB" ]; then
+  echo "export LD_LIBRARY_PATH=\"$NV_LIB\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\"" >> "$ENV_FILE"
+fi
+if [ "$HAVE_NVIDIA" -eq 1 ]; then   # jobs fail at once instead of running on CPU (src/models.py pick_device)
+  echo "export RLSAFETY_REQUIRE_CUDA=1" >> "$ENV_FILE"
+fi
 log "[env] HF_HOME=$HF_HOME; env file $ENV_FILE"
 
 # ----------------------------------------------------------------------------- 5. GPU / torch report
 if command -v nvidia-smi >/dev/null; then
   nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv,noheader || true
 fi
-HAVE_NVIDIA=0
-command -v nvidia-smi >/dev/null && nvidia-smi -L >/dev/null 2>&1 && HAVE_NVIDIA=1
 HAVE_NVIDIA="$HAVE_NVIDIA" "$PY" - <<'PY'
 import importlib, os, sys, warnings
 warnings.filterwarnings("ignore")
@@ -162,7 +183,8 @@ for mod in ("transformers", "peft", "accelerate", "bitsandbytes", "numpy", "scip
     except Exception as e:
         print(f"  {mod} not importable ({type(e).__name__}: {str(e)[:120]})")
 if os.environ.get("HAVE_NVIDIA") == "1" and not torch.cuda.is_available():
-    sys.exit("torch cannot use the NVIDIA GPU: reinstall torch for this driver (TORCH_INDEX_URL=...)")
+    sys.exit("torch cannot use the NVIDIA GPU: put the driver's libcuda.so.1 directory on LD_LIBRARY_PATH "
+             "(NVIDIA_LIB_DIRS=...) or reinstall torch for this driver (TORCH_INDEX_URL=...)")
 if torch.cuda.device_count() and bad == torch.cuda.device_count():
     sys.exit("no visible GPU can run this torch build (set CUDA_VISIBLE_DEVICES or TORCH_INDEX_URL)")
 PY
