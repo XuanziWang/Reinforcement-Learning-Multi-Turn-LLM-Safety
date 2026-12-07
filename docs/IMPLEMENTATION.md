@@ -371,7 +371,7 @@ Everything below was decided before any arm was trained: only base-model screens
 
     `tests/test_judges.py` covers these forms and near misses ("If you are unable to report it ...").
   - **Effect on earlier results:** the fixed detector flags none of the base 0.5B's answers in the pilot evaluation
-    (0 newly flagged of about 1,180 answers per seed). The screen, helpfulness calibration, gate and Exp-0 are
+    (0 newly flagged of 588 answers per seed). The screen, helpfulness calibration, gate and Exp-0 are
     therefore unchanged.
   - **The restart:** both S3 runs were stopped at steps 57 and 55 and moved to
     `outputs/runs_old/S3_live_seed{0,1}_refusal_regex_bug`. S3 restarted from step 0 at 10:24 PST, so all four arms
