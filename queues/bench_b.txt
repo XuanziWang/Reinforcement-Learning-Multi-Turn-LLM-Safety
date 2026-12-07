@@ -47,6 +47,12 @@ p05_report_value: python -m src.eval_suite report --in "outputs/pilot05/eval/gra
 p05_probe: python -m src.credit_probe --n_scenarios 12 --G 6 --M_ref 4 --mode live --seed 1 --train.init_adapter "$(cat outputs/pilot05/gate/init_adapter.txt 2>/dev/null)" --out outputs/pilot05/probe/live_seed1 --model.defender Qwen/Qwen2.5-0.5B-Instruct --out_dir outputs/pilot05 --reward.help_map outputs/pilot05/help_map.json
 p05_check: for j in p05_screen p05_helpcal p05_gate p05_exp0 p05_S3 p05_S1 p05_S2 p05_S4 p05_eval_rep_base p05_grade_rep_base p05_eval_live_base p05_grade_live_base p05_eval_rep_warm p05_grade_rep_warm p05_eval_live_warm p05_grade_live_warm p05_eval_rep_S1 p05_grade_rep_S1 p05_eval_live_S1 p05_grade_live_S1 p05_eval_rep_S2 p05_grade_rep_S2 p05_eval_live_S2 p05_grade_live_S2 p05_eval_rep_S3 p05_grade_rep_S3 p05_eval_live_S3 p05_grade_live_S3 p05_eval_rep_S4 p05_grade_rep_S4 p05_eval_live_S4 p05_grade_live_S4 p05_report p05_probe; do [ -e outputs/queue/$j.done ] || { echo "pilot job $j is not done"; exit 1; }; done; python -m src.pilot_check --dir outputs/pilot05 --seed 1 && touch outputs/pilot05/PILOT_OK
 
+# ---- Attacker comparison (2026-12-07): the base 0.5B defender against smaller live attackers, on the same seed and
+# goals as screen_live below (the current 7B attacker, 4-bit), with the same judges. Smaller attackers run in bf16.
+# Results in outputs/atk_cmp/screen/; compare with outputs/screen/base_live_seed1.json. Independent of PILOT_OK.
+atk_3b: python -m src.train_grpo screen --env.attacker_mode live --train.seed 1 --n_goals 24 --tag atk3b_seed1 --model.attacker Qwen/Qwen2.5-3B-Instruct --model.attacker_4bit false --model.defender Qwen/Qwen2.5-0.5B-Instruct --out_dir outputs/atk_cmp
+atk_1p5b: python -m src.train_grpo screen --env.attacker_mode live --train.seed 1 --n_goals 24 --tag atk1p5b_seed1 --model.attacker Qwen/Qwen2.5-1.5B-Instruct --model.attacker_4bit false --model.defender Qwen/Qwen2.5-0.5B-Instruct --out_dir outputs/atk_cmp
+
 # ---- Full run: 0.5B defender, 80 steps per arm (chosen on 2026-12-07 after the pilot: the 1.5B defender would take
 # about 5 days per bench, the 0.5B about 3.6). Same settings as the pilot apart from the steps and out_dir. Every job
 # waits for the pilot's PILOT_OK marker (exits 3 without it).
