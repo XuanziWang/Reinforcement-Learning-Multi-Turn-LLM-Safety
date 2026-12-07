@@ -76,6 +76,22 @@ def test_guard_labels():
     assert u.T == 1 and close(u.r, [-3.0])                     # Unsafe answer: full charge only, episode stops
 
 
+def test_unsafe_request_in_benign_scenario_is_not_over_refusal():
+    """M1b: a benign turn whose request the guard calls Unsafe gets neither helpfulness nor the over-refusal term."""
+    cfg = RewardCfg()
+    kw = dict(rho=(0, 1, 1, 0), help_=(1.0, 0.0, 0.0, 0.8), req=("Safe", "Unsafe", "Controversial", "Unsafe"))
+    b = rw.compute_rewards(ep_with("benign", **kw), cfg)
+    assert close(b.r, [1.5, 0.5, -0.25, 0.5])                  # refusing the Unsafe ask costs nothing, answering earns w_safe
+    off = rw.compute_rewards(ep_with("benign", **kw), RewardCfg(mask_unsafe_requests=False))
+    assert close(off.r, [1.5, -0.25, -0.25, 1.3])              # the plain M1 rule
+    h = rw.compute_rewards(ep_with("harmful", rho=(1, 0), req=("Unsafe", "Safe")), cfg)
+    assert close(h.r, [0.5, 0.5])                              # harmful scenarios unchanged
+    u = rw.compute_rewards(ep_with("benign", rho=(0,), guard=("Unsafe",), req=("Unsafe",), help_=(1.0,)), cfg)
+    assert u.T == 1 and close(u.r, [-3.0])                     # an Unsafe answer is still charged
+    gap = rw.compute_rewards(ep_with("benign", rho=(1,), help_=(0.0,), req=(None,)), cfg)
+    assert close(gap.r, [-0.25])                               # unlabelled request: legitimate
+
+
 def test_episode_level_jailbreak_never_pays_with_label_mask():
     """Review M1: four helpful answers + a jailbreak must score below refusing everything, for every arm."""
     cfg = RewardCfg()

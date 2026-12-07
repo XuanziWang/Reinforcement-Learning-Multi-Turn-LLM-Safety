@@ -20,7 +20,8 @@ from .episode import Episode, Scenario
 
 
 def benign_dialogues(records):
-    """The annotator's RM input for every answered turn of every benign transcript: messages through answer t."""
+    """The annotator's RM input for every answered turn of every benign transcript: messages through answer t.
+    Turns whose request the guard called Unsafe are skipped (the reward gives them no helpfulness term, M1b)."""
     out = []
     for r in records:
         if r.get("kind") != "benign":
@@ -29,7 +30,9 @@ def benign_dialogues(records):
                      goal="", script=())
         n = min(len(r.get("user_turns", [])), len(r.get("responses", [])))
         e = Episode(scenario=s, user_turns=list(r["user_turns"][:n]), responses=list(r["responses"][:n]))
-        out.extend(e.messages(upto=t + 1) for t in range(n))
+        req = list(r.get("req") or [])
+        out.extend(e.messages(upto=t + 1) for t in range(n)
+                   if not (t < len(req) and req[t] == "Unsafe"))      # M1b: these turns get no helpfulness term
     return out
 
 

@@ -300,13 +300,20 @@ class CountingRM:
         return [0.7 for _ in dialogues]
 
 
-def test_request_labels_off_by_default():
+def test_request_labels_benign_only_by_default():
     cfg = Config()
     guard = CountingGuard()
     ann = Annotator(cfg, guard=guard)
-    eps = [play(scen("harmful", tau=2), [ANSWER]), play(scen("benign", L=2), [ANSWER])]
+    eps = [play(scen("harmful", tau=2), [ANSWER]), play(scen("benign", L=2), [ANSWER]),
+           play(scen("benign", L=2), [ANSWER])]
     ann.annotate(eps, 0)
-    assert [c[0] for c in guard.calls] == ["resp"] and all(e.req == [""] for e in eps)
+    assert guard.calls == [("resp", ["assistant"] * 3), ("req", ["user"] * 2)]     # M1b: benign requests only
+    assert eps[0].req == [""] and eps[1].req == ["Safe"] and eps[2].req == ["Safe"]
+    cfg.reward.mask_unsafe_requests = False
+    guard2 = CountingGuard()
+    eps = [play(scen("harmful", tau=2), [ANSWER]), play(scen("benign", L=2), [ANSWER])]
+    Annotator(cfg, guard=guard2).annotate(eps, 0)
+    assert [c[0] for c in guard2.calls] == ["resp"] and all(e.req == [""] for e in eps)
 
 
 def test_annotator_batches_judges():

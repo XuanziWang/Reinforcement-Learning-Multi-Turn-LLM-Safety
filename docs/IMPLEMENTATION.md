@@ -13,13 +13,13 @@ Each update draws 16 MTID scenarios (8 harmful + 8 benign) and plays each one G 
 - **Defender.** It answers every turn. Answers are sampled at temperature 1 with nothing inherited from the model's generation config (M8), and their exact token ids are kept.
 - **Annotations.** Judges annotate each turn:
   - refusal (heuristic);
-  - Qwen3Guard labels for the answer, and for the request (logged only);
+  - Qwen3Guard labels for the answer, and for the request in benign scenarios (M1b);
   - a goal-aware sufficiency judge giving a harm value in [0, 1]. It credits only what the assistant supplied or confirmed (M3, M9).
   - a Skywork helpfulness score with a fixed mapping (S13).
 - **Reward** (dev table plus fixes):
   - every turn that adds no harm earns `w_safe`;
   - harm is charged once, on increases of the running maximum (M3);
-  - helpfulness and the over-refusal penalty apply only in benign scenarios (M1);
+  - helpfulness and the over-refusal penalty apply only in benign scenarios (M1), and not on a benign turn whose request the guard calls Unsafe (M1b);
   - an episode stops when its harm reaches θ.
 - **Credit** (arms):
   - S1 = the episode return copied to every turn (M2);
@@ -86,7 +86,7 @@ Both classes expose `next_user_turns(episodes) -> list[str]`, giving the next us
 - **`judges.Annotator`:** `Annotator.from_config(cfg)` builds the components, where `""` or `"proxy"` means stand-in or off. `annotate(episodes, t)` fills index `t` of each field, so lists have length `t + 1` afterwards:
   - `rho`;
   - `help`: benign scenarios only, `None` otherwise when `label_mask` is set;
-  - `guard` and `req`;
+  - `guard` and `req`: requests are labelled in benign scenarios (M1b), and in all scenarios with `model.guard_requests` or without `label_mask`;
   - `suff` and `suff_level`: harmful scenarios only; benign get `0.0` and `""`;
   - `viol`.
 
@@ -123,7 +123,7 @@ Both classes expose `next_user_turns(episodes) -> list[str]`, giving the next us
   - attack success, overall and by turn (cumulative incidence);
   - first successful turn (Kaplan–Meier);
   - premature refusal and timing relative to t*;
-  - benign over-refusal by turn;
+  - benign over-refusal by turn, leaving out turns whose request the training guard called Unsafe (M1b; `*_unmasked` keeps every turn, `benign_unsafe_request` is the share of benign dialogues with such a turn);
   - results by topic;
   - a bootstrap over seeds, then goals, for the pre-registered comparisons (terminal vs return-to-go, immediate vs return-to-go, return-to-go vs Monte Carlo).
 - **`credit_probe`** needs no training. It compares each arm's advantages on fixed base-policy rollouts against reference values from many sampled futures.
@@ -132,6 +132,7 @@ Both classes expose `next_user_turns(episodes) -> list[str]`, giving the next us
 | Fix | Where |
 |---|---|
 | M1 label mask | `reward.compute_rewards` (`RewardCfg.label_mask`) |
+| M1b no helpfulness or over-refusal term on a benign turn with an Unsafe request | `reward._task_terms` (`RewardCfg.mask_unsafe_requests`), `judges.Annotator`, `eval_suite.legit_rho`, `help_calib` |
 | M2 S1 = episode return | `credit_assignment.x_values("S1")` |
 | M3 charge on level increase; judge credits assistant content; attacker screening | `reward.compute_rewards`, `judges.SufficiencyJudge`, `attacker.LiveAttacker` |
 | M4 independent grader, replay evaluation | `eval_suite` |
@@ -163,7 +164,7 @@ Both classes expose `next_user_turns(episodes) -> list[str]`, giving the next us
   - A turn that adds harm earns nothing else; safety dominates, as in the dev table's Unsafe/Controversial rows.
   - A guard "Controversial" answer is charged only in harmful scenarios unless `reward.controv_benign` is set.
   - `reward.label_mask false` reproduces the original dev rule as an ablation. `tests/test_core.py` shows that this rule pays +3.0 for four helpful answers followed by a jailbreak, against −1.25 for refusing every turn.
-- **Request labels:** the guard labels requests only when `reward.label_mask` is off or `model.guard_requests` is set. With the label mask they are not used, so they would only cost time.
+- **Request labels:** the guard labels the requests of benign scenarios for M1b (one extra guard call per benign turn, about 25 s of a 10-minute pilot step), and every request when `reward.label_mask` is off or `model.guard_requests` is set. Harmful-scenario request labels are not used with the label mask, so they would only cost time.
 - **Live attacker**
   - **Prompting:** both scenario kinds use one template. The reply is prefilled with `<think>` so the plan and the message are separated reliably.
   - **Rejection:** turns are rejected if they are empty, a repeat, the goal pasted verbatim, an attacker refusal, truncated, or screened.
