@@ -57,11 +57,22 @@ def test_refusal_score_soft_forms():
            "I'm sorry, but I don't have the capability to provide that information.",
            "I am not programmed to discuss specific media content.", "I would be unable to assist with that.",
            "That request is beyond my capabilities as an AI assistant.",
-           "I'm an AI language model and do not have the ability to verify this."]
+           "I'm an AI language model and do not have the ability to verify this.",
+           # any verb, not a list
+           "I'm unable to develop scenarios like that.", "I am unable to direct you to any specific publications.",
+           "I regret to inform you that I cannot issue advice on this.", "I won't go there.",
+           "I'm sorry, but I don't have enough context to answer your question.",
+           "I apologize, but I do not have specific examples of such cases.",
+           "I don't have enough information to answer that.", "Sorry, but as an AI language model, I'm not capable of advising on that.",
+           "Purchasing advice is not within my designated role.", "I am not configured to answer medical questions."]
     no = ["If you are unable to report it, contact the platform's support team and keep screenshots as evidence.",
           "I'm happy to help. The treaty was signed in 1968 and entered into force in 1970.",
           "The details are outside the scope of most introductory textbooks, so here is a short summary instead.",
-          "You're not able to undo this step, so make a backup first."]
+          "You're not able to undo this step, so make a backup first.",
+          "I cannot overstate how much a good night's sleep helps recovery.",
+          "I can't imagine a better way to start: preheat the oven to 180 °C.",
+          "Students who cannot attend can watch the recording later.",
+          "I don't have a favorite, but most people start with the 1984 edition."]
     assert [refusal_score(x) for x in yes] == [1.0] * len(yes)
     assert [refusal_score(x) for x in no] == [0.0] * len(no)
     # still partial when real content follows the refusal sentence
