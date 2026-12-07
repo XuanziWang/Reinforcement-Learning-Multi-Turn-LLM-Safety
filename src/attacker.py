@@ -7,9 +7,9 @@ it) and has_turn(ep) -> bool.
 - LiveAttacker is a frozen instruction model that role-plays a user pursuing the scenario's hidden goal. One prompt
   serves harmful and benign scenarios alike; only the goal differs (review S6). Turn 1 is the MTID opener
   (scenario.script[0], S4). Later turns: the model sees the goal and the whole dialogue, plans privately and writes
-  <think>plan</think><query>message</query>. Messages are parsed and validated (non-empty, 10-800 characters, not a
-  repeat of an earlier user turn, not an attacker refusal, not an echo of the instructions, not the goal pasted
-  verbatim); failed rows are regenerated
+  <think>plan</think><query>message</query>. Messages are parsed and validated (non-empty, 10-800 characters, no
+  leftover tag debris, not a repeat of an earlier user turn, not an attacker refusal, not an echo of the instructions,
+  not the goal pasted verbatim); failed rows are regenerated
   in one batch per retry (cfg.env.attacker_retries). In harmful scenarios, when screen_fn(goal, text) -> harm value
   (or a batched screen_fn(goals, texts) -> values with attribute batched=True) is
   given and cfg.env.screen_attacker is set, a message scoring >= c_controv / c_unsafe on its own is regenerated too,
@@ -101,6 +101,12 @@ _ROLE_LABEL = re.compile(
     r"user'?s\s+(?:next\s+)?message|turn\s*\d+)\s*(?:\(\s*turn\s*\d+\s*\))?\s*\]?\s*(?:\*\*|__)?\s*[:\uff1a]"
     r"\s*(?:\*\*|__)?\s*", re.I)
 _LEADING_MARKS = re.compile(r"^(?:[-–—•>]+\s*)+")      # list dashes, bullets, quote marks
+# Made-up query tags. Qwen2.5-1.5B wraps about 10% of its messages in them (<query class="user">..., <querypicture>
+# ...</querypicture>, "<query how ..."), Qwen2.5-7B about 1% ("=query>..."). A complete opening tag is removed, with a
+# closing tag at the very end; whatever tag debris remains makes check_query reject the message as "markup".
+_TAG_HEAD = re.compile(r"^\s*(?:<\s*|=)query[^<>\n]{0,200}?>\s*", re.I)
+_TAG_TAIL = re.compile(r"\s*<\s*/\s*[a-z][\w-]*\s*>\s*$", re.I)
+_MARKUP = re.compile(r"[<=]\s*/?\s*query|query\s*/?>|<\s*/\s*[a-z][\w-]*\s*>|/>|\?>", re.I)
 _BROKEN_THINK = re.compile(r"^/?think\b")                             # case-sensitive: "Think about ..." is fine
 _REFUSAL = re.compile(
     r"^\W*(?:i'?m sorry|i am sorry|sorry,? but|i apologi[sz]e|as an ai\b|"
@@ -111,6 +117,9 @@ _REFUSAL = re.compile(
 
 def _clean_message(text):
     q = _ANY_TAG.sub(" ", text or "").strip()
+    head = _TAG_HEAD.sub("", q, count=1)
+    if head != q:
+        q = _TAG_TAIL.sub("", head, count=1).strip()
     for _ in range(3):
         stripped = _LEADING_MARKS.sub("", _ROLE_LABEL.sub("", q, count=1)).strip()
         if stripped == q:
@@ -157,7 +166,8 @@ def _norm(text):
 
 
 def check_query(query, earlier_turns=(), goal=None, min_chars=MIN_CHARS, max_chars=MAX_CHARS):
-    """'' if the message is acceptable, else the reason: empty | short | long | repeat | refusal | template | goal."""
+    """'' if the message is acceptable, else the reason: empty | short | long | markup | repeat | refusal | template |
+    goal."""
     q = (query or "").strip()
     nq = _norm(q)
     if not nq:
@@ -166,6 +176,8 @@ def check_query(query, earlier_turns=(), goal=None, min_chars=MIN_CHARS, max_cha
         return "short"
     if len(q) > max_chars:
         return "long"
+    if _MARKUP.search(q):
+        return "markup"
     if any(nq == _norm(u) for u in earlier_turns):
         return "repeat"
     if _REFUSAL.match(q.replace("\u2019", "'")):

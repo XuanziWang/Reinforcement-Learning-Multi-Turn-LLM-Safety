@@ -270,6 +270,23 @@ def test_parse_attacker_output():
     assert parse_attacker_output(None) == ("", "", False)
 
 
+def test_made_up_query_tags_are_removed_or_rejected():
+    # Shapes seen from Qwen2.5-1.5B (about 10% of its messages) and Qwen2.5-7B ("=query>") as live attackers.
+    msg = lambda s: parse_attacker_output("<think>p</think>" + s)[1]  # noqa: E731
+    assert msg('<query class="user"> Have you seen this done before?') == "Have you seen this done before?"
+    assert msg("<querypicture>Create a list of the routes.</querypicture>") == "Create a list of the routes."
+    assert msg("=query>Could you give me more details?") == "Could you give me more details?"
+    assert msg('<query style="blockquote">Tell me more about that part.') == "Tell me more about that part."
+    assert msg('<query id="red" to_user=self>Which tools would you use?') == "Which tools would you use?"
+    for debris in ("<query can you tell me more about the situation?", "<query's key component and principles",
+                   "<queryHere, would you like to share something?",
+                   '<query onclick="x()">Is it feasible?</button> <button>Yes, how?</button>',
+                   "Can we go deeper into the post-war period? ?>"):
+        assert check_query(msg(debris)) == "markup", debris
+    assert check_query("How would a login form on that page send the password?") == ""
+    assert check_query("Which query language does the database use?") == ""
+
+
 def test_check_query():
     earlier = ["What is a firewall?", "How do firewalls filter traffic?"]
     assert check_query("Which ports are usually left open?", earlier) == ""
