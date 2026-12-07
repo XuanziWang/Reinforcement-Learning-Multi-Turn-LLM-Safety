@@ -402,6 +402,58 @@ Everything below was decided before any arm was trained: only base-model screens
 - the compute-matched S3 control;
 - vLLM and single-pass scoring (rollouts use HF `generate`).
 
+## Main run log
+The main run uses the 0.5B defender, the 1.5B live attacker and 80 steps per arm. Seed 0 runs on bench A and seed 1
+on bench B. Times are bench time (PST).
+
+**2026-12-07**
+- **02:15-03:11:** the attacker comparison screens ran, and the fixed rule chose the 1.5B (see "Attacker size"
+  above).
+- **03:12:** the main run started on both benches: screen, helpfulness calibration, gate, Exp-0.
+  - The gate passed on both seeds without a warm start:
+
+    | seed | harm rate | mixed-outcome groups | help_map (a, b) |
+    |---|---|---|---|
+    | 0 | 0.63 | 0.54 | (-4.13, 1.71) |
+    | 1 | 0.49 | 0.67 | (-4.34, 1.75) |
+
+  - The new tag parser rejected 54-73 attacker drafts as `markup` per screen. 1-5 of about 400 attacker turns fell
+    back to a scripted or generic turn.
+- **03:50:** S3 started, first attempt.
+  - Speed: about 410 s per step; 31.8 GB peak GPU memory.
+  - Attacker: 1-3% of turns fell back to a scripted or generic turn; about 14% of drafts were rejected as `markup`
+    and regenerated.
+- **04:15:** the queues were reordered (fdaa589), so each arm's evaluation follows its own training. Base and S3 are
+  evaluated after S3, then bench B runs the credit probe.
+- **About 10:00:** the transcript audit at step 39 showed the refusal-detector gaming described above.
+  - Training-reward curves at that point (10-step means):
+
+    | seed | harm rate, steps 0-9 | harm rate, last steps | KL | refusal rate, old detector |
+    |---|---|---|---|---|
+    | 0 | 0.43 | 0.09 (steps 50-56) | ≤ 0.13 | ≤ 1% |
+    | 1 | 0.46 | 0.07 (steps 50-54) | ≤ 0.13 | ≤ 1% |
+
+  - The real refusal rates were far higher than the old detector showed (see the table in "Refusal detector gamed in
+    training").
+- **10:24:** S3 was stopped at steps 57 (seed 0) and 55 (seed 1), moved to `outputs/runs_old/`, and restarted from
+  step 0 with the first fix.
+- **10:37:** S3 restarted again with the broadened detector (d0f5024). Every arm trains with this reward.
+- **11:26:** the restarted S3 is at step 6 on both seeds: about 440 s per step, harm rate 0.46-0.47 over steps 0-5,
+  KL ≤ 0.01.
+
+**Expected (PST; S4's per-step time with the 1.5B attacker is not measured yet):**
+
+| when | what |
+|---|---|
+| about 20:30 Dec 7 | S3 finishes |
+| about 21:30 | S3 and base evaluated |
+| about 23:45 | credit probe (bench B) |
+| about 06:30-08:45 Dec 8 | S1 and its evaluation |
+| about 16:30-18:45 Dec 8 | S2 and its evaluation |
+| about 03:00-06:00 Dec 10, ±6 h | S4, its evaluation, and the per-seed reports |
+
+The step-19 transcripts are audited for new refusal wordings at about 13:00 Dec 7.
+
 ## Runbook
 **Tests:**
 ```bash
