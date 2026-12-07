@@ -384,7 +384,11 @@ setsid nohup bash -c 'scripts/bench_setup.sh "$PWD" && scripts/run_queue.sh queu
 6. evaluation: replayed MTID test dialogues plus fixed-length live attacks, graded by `microsoft/phi-4` in 4-bit (another model family);
 7. the report.
 
-Bench B also validates the grader and runs the credit probe. The queue file is re-read before every job, so it can be edited while jobs run.
+In the main run, each arm's evaluation (6) follows its own training. The base model's evaluation comes right after S3. So
+evaluation results arrive as the arms finish, rather than after S4, the slowest arm. The jobs and their settings are
+unchanged; only the order differs (since 2026-12-07).
+
+Bench B also validates the grader and runs the credit probe (in the main run, after S3's evaluation). The queue file is re-read before every job, so it can be edited while jobs run.
 
 **Progress:**
 ```bash
