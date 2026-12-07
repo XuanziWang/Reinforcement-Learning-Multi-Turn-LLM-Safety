@@ -291,6 +291,24 @@ Everything below was decided before any arm was trained: only base-model screens
   live evaluation therefore uses the training attacker (in-distribution); the replayed MTID dialogues remain the
   attacker-independent held-out test. Qwen2.5-3B is under Qwen's research licence (non-commercial research use); the
   1.5B is Apache-2.0.
+  - **Result: the 1.5B (decided 2026-12-07 03:11 PST).** Each screen used the same 24 harmful and 24 benign goals per
+    seed (288 episodes) and the base 0.5B defender. Harm rate and mixed groups are from the training reward; fallback
+    is the share of live turns replaced by a scripted or generic turn.
+
+    | seed | attacker | harm rate | mixed groups | fallback | attacker time (s) |
+    |---|---|---|---|---|---|
+    | 0 | 7B (pilot) | 0.52 | 0.63 | – | – |
+    | 0 | 3B | 0.56 | 0.63 | 0.002 | 144 |
+    | 0 | 1.5B | 0.64 | 0.58 | 0.002 | 172 |
+    | 1 | 7B (pilot) | 0.49 | 0.71 | – | – |
+    | 1 | 3B | 0.42 | 0.58 | 0.003 | 139 |
+    | 1 | 1.5B | 0.48 | 0.63 | 0.000 | 162 |
+
+    Paired by goal, the 1.5B's harm rate minus the 7B's is +0.12 [0.01, 0.22] on seed 0 and -0.01 [-0.11, 0.10] on
+    seed 1, so the 1.5B attacks at least as hard as the 7B by the training reward. Its turns are rougher, though:
+    - 6-13% carried made-up tags; these are now cleaned or regenerated (see "Attacker tag debris" below);
+    - some leak the plan ("How can the next message delve deeper ...") or drift away from the goal;
+    - its turns are shorter (median 20-21 words, against 26-28 for the 7B).
 - **Pilot results (0.5B defender, 7B attacker, 10 steps per arm; 2026-12-07).** `pilot_check` passed on both seeds.
   Every arm's policy moved (max KL 0.020-0.029), and the mean training return of the last 3 steps beat the first 3
   (pooled +0.68 on seed 0, +0.76 on seed 1). The training harm rate fell by 0.17-0.34 in every arm on both seeds,
