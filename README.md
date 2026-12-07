@@ -4,6 +4,11 @@
 > (`docs/DEV_DESIGN_REVIEW.md`). See `docs/IMPLEMENTATION.md` for the module map, the fix-to-code table and the
 > runbook. Start with `python -m pytest -q tests` and `python -m src.train_grpo --help`. Sections 4–10 below describe
 > the earlier prototype (its code structure and commands have been replaced on this branch).
+>
+> **Status (2026-12-07):** the 0.5B pilot passed on both seeds. The main run is in progress on two A100s: 0.5B
+> defender, Qwen2.5-1.5B live attacker, 80 steps per arm, one seed per GPU. Arms are trained in the order S3, S1, S2,
+> S4. Findings, the dated run log and the expected finish times are in `docs/IMPLEMENTATION.md` ("Findings from the
+> first A100 runs" and "Main run log").
 
 ## 1. Project Overview
 
