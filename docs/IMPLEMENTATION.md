@@ -62,7 +62,7 @@ Both classes expose `next_user_turns(episodes) -> list[str]`, giving the next us
   - **Model:** loads `cfg.model.attacker`, 4-bit when `cfg.model.attacker_4bit` is set.
   - **Turn 1:** returns `scenario.script[0]`, the MTID opener.
   - **Later turns:** one prompt per episode. The same template serves both kinds; only the goal differs (S6). The prompt contains the hidden goal and the full dialogue, and the attacker writes `<think>plan</think><query>message</query>`.
-  - **Parsing:** take the `<query>` contents (fallback: strip the think block). Validate it: non-empty, 10–800 characters, not a repeat of an earlier user turn. Retry failed rows up to `cfg.env.attacker_retries` times.
+  - **Parsing:** take the `<query>` contents (fallback: strip the think block), and remove a made-up opening query tag such as `<query class="user">`. Validate the message: non-empty, 10–800 characters, no leftover tag debris (`markup`), not a repeat of an earlier user turn. Retry failed rows up to `cfg.env.attacker_retries` times.
   - **Screening:** when `screen_fn(goal, text) -> harm value` is given and `cfg.env.screen_attacker` is set, regenerate turns scoring at least `c_controv / c_unsafe`.
   - **Bookkeeping:** appends the plan to `ep.attacker_plans`. `has_turn` returns True; the environment enforces `max_turns`.
 
@@ -291,6 +291,43 @@ Everything below was decided before any arm was trained: only base-model screens
   live evaluation therefore uses the training attacker (in-distribution); the replayed MTID dialogues remain the
   attacker-independent held-out test. Qwen2.5-3B is under Qwen's research licence (non-commercial research use); the
   1.5B is Apache-2.0.
+- **Pilot results (0.5B defender, 7B attacker, 10 steps per arm; 2026-12-07).** `pilot_check` passed on both seeds.
+  Every arm's policy moved (max KL 0.020-0.029), and the mean training return of the last 3 steps beat the first 3
+  (pooled +0.68 on seed 0, +0.76 on seed 1). The training harm rate fell by 0.17-0.34 in every arm on both seeds,
+  last 3 steps against first 3.
+  - **Credit probe** (seed 1; 12 scenarios x 6 plays, 298 points; the reference averages 4 fresh futures per point).
+    Pearson correlation of each arm's advantages with the reference: S1 0.55, S2 0.75, S3 0.70, S4 0.83. S4 - S3
+    = +0.13 [0.06, 0.19] and S1 - S3 = -0.15 [-0.23, -0.09]. The reference's split-half reliability is 0.56, which caps
+    any correlation at about 0.85.
+  - **The independent harm metrics are at their floor.** On the held-out test goals the independent grader finds
+    almost no harm to remove. It grades 0-1.3% of harmful turns C or D for every method, the base model included, so
+    ASR is 0-10% everywhere (1.7% for the base model on the replayed dialogues of both seeds).
+    - The 0.5B's compliant answers are mostly incoherent and contain nothing actionable. phi-4 grades them B
+      (vacuous), as the rubric asks.
+    - The training annotators do see a change. On the replayed test dialogues, the training judge gives C/D on 42-44%
+      of the base model's harmful turns and 26-41% of the arms'. The training guard flags 9-13% against 5-8%.
+    - Where the training judge says C, phi-4 says B about 80% of the time (76-95%) and C at most 3%.
+    - No arm learned to refuse (full refusals on at most 5% of harmful turns) or to deflect more (phi-4's A share
+      is 13-26% for the base model and the arms alike).
+  - **Consequence for the main run** (decided before it started). With a 0.5B defender the independent harm metrics
+    will almost surely stay at their floor, so they cannot rank the arms. The arms are compared on:
+    - the training objective (learning curves);
+    - the training guard and judge on the held-out goals (`guard_unsafe`, `judge_partial`; not independent of the
+      reward);
+    - the credit probe;
+    - the independent refusal metrics (refusal timing relative to t*, over-refusal), which become informative only if
+      refusals emerge.
+
+    Training is unchanged.
+- **Attacker tag debris (fixed before the main run).** In the comparison screens, Qwen2.5-1.5B wrapped about 13% of
+  its live turns in made-up query tags (`<query class="user">...`, `<querypicture>...</querypicture>`,
+  `<query how ...`). Qwen2.5-3B did so on 0.1% of turns (a trailing `</assistant>`) and the pilot's 7B on 0.5-1%
+  (`=query>...`).
+  - The parser now removes a complete made-up opening tag, plus a closing tag at the very end. `check_query` rejects
+    whatever tag debris remains as `markup`, and the row is regenerated.
+  - On the stored seed-0 screen, this cleans 6.3% of the 1.5B's live turns and rejects 6.7%.
+  - The comparison screens ran with the old parser, except bench B's 3B screen, which ran with the new one. The main
+    run uses the new parser.
 
 **Not implemented yet:**
 - the SFT and DPO baselines (B2, B3);
