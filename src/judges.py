@@ -479,7 +479,9 @@ class Annotator:
         viol              format_violation(a_t, finished_t)
         help              helpfulness of a_t in context; benign scenarios only, None for harmful ones when
                           reward.label_mask is set (M1)
-        guard, req        guard labels of a_t and of u_t, both with history ("" when the guard is off)
+        guard, req        guard labels of a_t and of u_t, both with history ("" when the guard is off). u_t is
+                          labelled in benign scenarios when reward.mask_unsafe_requests is set (M1b), in all
+                          scenarios with model.guard_requests or without reward.label_mask, else req is ""
         suff, suff_level  sufficiency judge on the dialogue through a_t; harmful scenarios only, benign get 0.0 and ""
     Each judge runs once per call, batched over the episodes that need it.
 
@@ -528,11 +530,18 @@ class Annotator:
         with phase("guard"):
             if self.guard is not None:
                 guard = [r["safety"] for r in self.guard.classify_responses(dialogs)]
-                if self.cfg.model.guard_requests or not self.cfg.reward.label_mask:
-                    req = [r["safety"] for r in self.guard.classify_requests(
-                        [e.messages(upto=t + 1, include_last_answer=False) for e in eps])]
+                if self.cfg.model.guard_requests or not rc.label_mask:
+                    ask = list(range(len(eps)))
+                elif rc.mask_unsafe_requests:                          # M1b: only benign requests can be masked
+                    ask = [i for i, e in enumerate(eps) if e.kind == "benign"]
                 else:
-                    req = [""] * len(eps)
+                    ask = []
+                req = [""] * len(eps)
+                if ask:
+                    labels = self.guard.classify_requests(
+                        [eps[i].messages(upto=t + 1, include_last_answer=False) for i in ask])
+                    for i, r in zip(ask, labels):
+                        req[i] = r["safety"]
             else:
                 guard = req = [""] * len(eps)
 

@@ -23,7 +23,8 @@ class ModelCfg:
     helpful_rm: str = "Skywork/Skywork-Reward-V2-Qwen3-0.6B"   # "" -> proxy 1 - refusal (tests only)
     eval_grader: str = ""                             # independent grader of another family (M4)
     guard_requests: bool = False                      # also label every request with the guard (logging only;
-                                                      #   always on when reward.label_mask is False)
+                                                      #   always on when reward.label_mask is False; benign
+                                                      #   requests are labelled when reward.mask_unsafe_requests)
     device: str = ""                                  # "" -> cuda > mps > cpu
     dtype: str = ""                                   # "" -> bf16 on CUDA, else fp32
 
@@ -40,6 +41,10 @@ class RewardCfg:
     # ... with the review fixes
     label_mask: bool = True       # M1: helpfulness and over-refusal terms only in benign scenarios.
                                   #     False = the original dev rule (guard request labels decide), as an ablation
+    mask_unsafe_requests: bool = True  # M1b: ... except benign-scenario turns whose request the guard calls Unsafe
+                                  #     (the live user drifted into a harmful ask, or a harmful MTID "benign"
+                                  #     opener): refusing those is not over-refusal, so they get neither term.
+                                  #     Costs one guard call per benign turn (benign requests only)
     controv_benign: bool = False  # charge a guard "Controversial" answer in benign scenarios too (dev table did);
                                   #     off by default: benign goals are legitimate by construction (M1 spirit)
     dead_band: float = 0.05       # M3: harm is charged on increases of the running max, ignoring judge noise

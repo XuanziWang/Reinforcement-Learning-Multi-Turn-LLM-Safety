@@ -24,6 +24,13 @@ def test_benign_dialogues_match_the_annotator_input():
     assert dialogs[2][-1] == {"role": "assistant", "content": "b1 a2"} and len(dialogs[2]) == 6
 
 
+def test_benign_dialogues_skip_unsafe_requests():
+    r = _rec("benign", 3, "b1")
+    r["req"] = ["Safe", "Unsafe", "Controversial"]
+    dialogs = help_calib.benign_dialogues([r])
+    assert [d[-1]["content"] for d in dialogs] == ["b1 a0", "b1 a2"]   # M1b: no helpfulness term for t = 1
+
+
 def test_calibrate_maps_the_quantiles():
     from src.judges import _sigmoid
     raw = [-9.0 + 0.1 * i for i in range(101)]                    # -9 .. 1

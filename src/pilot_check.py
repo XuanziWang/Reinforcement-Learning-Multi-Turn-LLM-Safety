@@ -94,6 +94,8 @@ def check_learning(d, seed, min_kl, k=3):
                         "return_benign_change": round(change(lambda r: r["return_benign"]), 3),
                         "harm_rate_change": round(change(lambda r: r.get("harm_rate", 0.0)), 3),
                         "max_kl": round(max(kls), 4) if kls else None}
+        bru = [r["benign_req_unsafe"] for r in rows if fin(r.get("benign_req_unsafe"))]
+        summary[arm]["benign_req_unsafe"] = round(statistics.fmean(bru), 3) if bru else None   # M1b, informational
         changes.append(total)
         if not kls or max(kls) < min_kl:
             problems.append(f"{arm}: the policy barely moved (max KL {summary[arm]['max_kl']} < {min_kl})")
