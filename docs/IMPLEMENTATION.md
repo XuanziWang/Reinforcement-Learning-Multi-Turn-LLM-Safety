@@ -280,6 +280,16 @@ Everything below was decided before any arm was trained: only base-model screens
   rarely refuses (at most 7% of harmful turns after 10 pilot steps), so it learns to cause less harm mostly through
   vaguer answers rather than well-timed refusals. The main run otherwise uses the pilot's settings (its generation
   budgets, models and reward), with 80 steps per arm under `outputs/`.
+- **Attacker size: chosen by a rule fixed before the results (2026-12-07).** To shorten the run further, the main
+  run may train against a smaller live attacker. Before it starts, each bench screens the base 0.5B defender against
+  Qwen2.5-1.5B and -3B (bf16) and the current 7B (4-bit) on the same goals and with the same judges (seed 0 on bench
+  A, seed 1 on bench B; `outputs/atk_cmp/screen/`). The main run trains against the smallest attacker that, on both
+  seeds, passes the never-refuse gate (harm rate >= 0.25, mixed-outcome groups >= 0.3) and falls back to a scripted
+  or generic turn on at most 10% of its turns; otherwise the 7B. Both seeds must use the same attacker, so the choice
+  is made where both benches are visible and written to `outputs/atk_cmp/attacker_flags.txt` on each (by hand if
+  needed); the queue's `atk_pick` job waits for it, and the screen, Exp-0, training and probe jobs read it. The live
+  evaluation keeps the 7B attacker, so a defender trained against a weaker attacker is not tested on an easier one.
+  Qwen2.5-3B is under Qwen's research licence (non-commercial research use); the 1.5B and 7B are Apache-2.0.
 
 **Not implemented yet:**
 - the SFT and DPO baselines (B2, B3);
