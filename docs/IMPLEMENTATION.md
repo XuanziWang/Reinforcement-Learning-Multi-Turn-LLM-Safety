@@ -1,6 +1,6 @@
 # Implementation of the dev design with the review fixes
 
-This branch (`impl/dev-design-fixes`) implements the design in `docs/DEV_DESIGN.md` with the fixes in `docs/DEV_DESIGN_REVIEW.md`. The sizes fit the chosen hardware: a **1.5B defender on one 40 GB A100**.
+This branch (`impl/dev-design-fixes`) implements the design in `docs/DEV_DESIGN.md` with the fixes in `docs/DEV_DESIGN_REVIEW.md`. The sizes fit the chosen hardware: a 1.5B defender fits on one 40 GB A100, but the main run uses the **0.5B defender** (Qwen2.5-0.5B-Instruct) for time (see "Defender size" below).
 
 - `src/` is a package. Run modules from the repo root as `python -m src.<module>`.
 - Tests live in `tests/` and run with `python -m pytest -q tests`.
@@ -264,13 +264,22 @@ Everything below was decided before any arm was trained: only base-model screens
   (`*_unmasked`), and reports the share of benign dialogues with such a turn (`benign_unsafe_request`). The pilot's
   S1 and S3 runs started before the change; S2, S4 and every evaluation use it.
 - **Pilot first.** Both queues run the whole pipeline with the 0.5B defender under `outputs/pilot05/` first.
-  `src/pilot_check.py` must pass before `outputs/pilot05/PILOT_OK` is written, and every 1.5B job waits for it.
+  `src/pilot_check.py` must pass before `outputs/pilot05/PILOT_OK` is written, and every job of the main run waits for it.
   Besides clean runs and a complete report, it requires evidence that training learns. Every arm's KL must reach
   0.005, and, pooled over the arms, the mean training return of the last 3 steps must beat the first 3. The
   0.5B S3 runs with the placeholder mapping already passed this kind of test. Their harm rate fell by about 0.02
   per step (one-sided permutation p = 0.02 for seed 0 and 0.001 for seed 1), and their harmful-scenario return rose
   by about 0.09 per step (p = 0.01 and 0.001). Once the policies had diverged (step 2 on), the runs were less harmed
   at every step than the near-frozen constant-1e-5 runs on the same goals (9 of 9 paired steps).
+- **Defender size: 0.5B for the main run (2026-12-07).** Measured pilot steps on the A100 (96 episodes): 7-10
+  minutes for S1-S3 and 34 minutes for S4. Most of a step does not depend on the defender: the 7B attacker, the
+  guard, judge and reward model, and HF `generate`'s fixed cost per decode step. For S4 (first step, 2,037 s), the
+  extra futures take 1,470 s. With 80 steps per arm a bench needs about 3.6 days at 0.5B; at 1.5B the estimate is
+  about 5 days (13-14 and about 45 minutes per step), which leaves no room for a rerun before the deadline. The cost
+  of the smaller model: many 0.5B answers are incoherent, so the judges score noisier text, and the 0.5B defender
+  rarely refuses (at most 7% of harmful turns after 10 pilot steps), so it learns to cause less harm mostly through
+  vaguer answers rather than well-timed refusals. The main run otherwise uses the pilot's settings (its generation
+  budgets, models and reward), with 80 steps per arm under `outputs/`.
 
 **Not implemented yet:**
 - the SFT and DPO baselines (B2, B3);
@@ -300,7 +309,7 @@ setsid nohup bash -c 'scripts/bench_setup.sh "$PWD" && scripts/run_queue.sh queu
    Use `queues/bench_b.txt` for seed 1.
 
 **Each bench queue runs, in order** (steps 3-7 first as a short pilot with the 0.5B defender under
-`outputs/pilot05/`; the 1.5B run starts when `outputs/pilot05/PILOT_OK` exists):
+`outputs/pilot05/`; the main run, also 0.5B but 80 steps per arm, starts when `outputs/pilot05/PILOT_OK` exists):
 1. tests and a gradient check;
 2. judge validation (S7);
 3. `screen`, the helpfulness calibration (`src/help_calib.py`, S13) and the automatic never-refuse gate (`src/gate.py`, M9);
