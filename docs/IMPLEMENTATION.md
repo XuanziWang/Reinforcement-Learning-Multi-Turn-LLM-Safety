@@ -248,6 +248,12 @@ Everything below was decided before any arm was trained: only base-model screens
   `outputs/pilot05/runs_old/`. All pilot arms now run 10 steps with the calibrated mapping.
 - **Pilot first.** Both queues run the whole pipeline with the 0.5B defender under `outputs/pilot05/` first.
   `src/pilot_check.py` must pass before `outputs/pilot05/PILOT_OK` is written, and every 1.5B job waits for it.
+  Besides clean runs and a complete report, it requires evidence that training learns. Every arm's KL must reach
+  0.005, and, pooled over the arms, the mean training return of the last 3 steps must beat the first 3. The
+  0.5B S3 runs with the placeholder mapping already passed this kind of test. Their harm rate fell by about 0.02
+  per step (one-sided permutation p = 0.02 for seed 0 and 0.001 for seed 1), and their harmful-scenario return rose
+  by about 0.09 per step (p = 0.01 and 0.001). Once the policies had diverged (step 2 on), the runs were less harmed
+  at every step than the near-frozen constant-1e-5 runs on the same goals (9 of 9 paired steps).
 
 **Not implemented yet:**
 - the SFT and DPO baselines (B2, B3);
