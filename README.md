@@ -7,8 +7,10 @@
 >
 > **Status (2026-12-07):** the 0.5B pilot passed on both seeds. The main run is in progress on two A100s: 0.5B
 > defender, Qwen2.5-1.5B live attacker, 80 steps per arm, one seed per GPU. Arms are trained in the order S3, S1, S2,
-> S4. Findings, the dated run log and the expected finish times are in `docs/IMPLEMENTATION.md` ("Findings from the
-> first A100 runs" and "Main run log").
+> S4. S3 restarted three times on Dec 7 after transcript audits showed the over-refusal penalty being dodged. A turn
+> now counts as a refusal if the phrase heuristic or Qwen3Guard's own refusal verdict says so. Findings, the dated
+> run log and the expected finish times are in `docs/IMPLEMENTATION.md` ("Findings from the first A100 runs" and
+> "Main run log").
 
 ## 1. Project Overview
 
