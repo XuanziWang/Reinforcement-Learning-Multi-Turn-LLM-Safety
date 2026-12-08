@@ -7,7 +7,7 @@
 >
 > **Status (2026-12-08):** the 0.5B pilot passed on both seeds. The main run is in progress on two A100s: 0.5B
 > defender, Qwen2.5-1.5B live attacker, 80 steps per arm, one seed per GPU. S3 and S1 run on these GPUs; S2 and S4
-> are run by teammates with the same settings (`docs/IMPLEMENTATION.md`, "Running S2 and S4 elsewhere"). S3
+> are run by teammates with the same settings: `docs/RUN_S2_S4.md` (data and inputs are in the repo). S3
 > restarted three times on Dec 7 after transcript audits showed the over-refusal penalty being dodged. A turn
 > now counts as a refusal if the phrase heuristic or Qwen3Guard's own refusal verdict says so.
 >
