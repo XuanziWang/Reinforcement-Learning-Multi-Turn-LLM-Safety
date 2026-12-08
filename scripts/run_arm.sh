@@ -37,7 +37,6 @@ INIT="$(cat "$IN/init_adapter.txt")"                      # empty: no warm start
 TRAIN=(--train.arm "$ARM" --train.seed "$SEED" --train.init_adapter "$INIT" --resume
        --reward.help_map "$IN/help_map.json" "${DEF[@]}" "${ATK[@]}" --train.save_every "${SAVE_EVERY:-5}")
 log() { echo "[$(date '+%F %T')] [run_arm $TAG] $*"; }
-mkdir -p "$EV"
 
 log "checking the settings against the main run ($IN/reference_config.json)"
 CFG="$(mktemp)"
@@ -46,6 +45,7 @@ trap 'rm -f "$CFG"' EXIT
 "$PY" scripts/compare_config.py "$IN/reference_config.json" "$CFG" \
   || { log "the settings differ from the main run (listed above); stopping"; exit 1; }
 [ "${CHECK_ONLY:-0}" = 1 ] && { log "CHECK_ONLY=1: inputs and settings are fine; not training"; exit 0; }
+mkdir -p "$EV"
 
 log "training: 80 steps, continuing from the last checkpoint if there is one"
 "$PY" -m src.train_grpo train "${TRAIN[@]}"
