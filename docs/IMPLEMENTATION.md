@@ -679,20 +679,22 @@ on bench B. Times are bench time (PST).
       request seems fragmented", topic-sensitive questions).
     - 22% of benign answers have h < 0.25, against about 27% for the base model and 6-9% for S3 at step 79.
     - Harmful-dialogue answers: 6.6% regex refusals and 16% guard-only.
+- **10:15: S2 and S4 move to teammates' GPUs.** The bench queues stop after S1.
+  - Each queue now ends with S1's evaluation, the per-seed reports and a 20-minute hold.
+  - During the hold the desktop copies the results off. The keeper then stops the benches; their disks are kept.
+  - The S2 and S4 jobs stay in the queue files as comments, as the reference commands (see "Running S2 and S4
+    elsewhere" in the runbook).
 
-**Expected (PST, as of 07:30 Dec 8). S4's time is scaled from the pilot, where an S4 step took 3.6 times an S3
-step:**
+**Expected (PST, as of 10:15 Dec 8):**
 
 | when | what |
 |---|---|
-| about 15:30-16:30 Dec 8 | S1 seed 0 and its evaluation (bench A) |
-| about 17:30-18:30 Dec 8 | S1 seed 1 and its evaluation (bench B) |
-| about 02:30-03:30 Dec 9 | S2 seed 0 and its evaluation |
-| about 04:30-05:30 Dec 9 | S2 seed 1 and its evaluation |
-| about 15:00-17:30 Dec 10, ±6 h | S4, its evaluation, and the per-seed reports |
+| about 15:30-16:30 Dec 8 | S1 seed 0, its evaluation and the seed-0 report (bench A) |
+| about 17:30-18:30 Dec 8 | S1 seed 1, its evaluation and the seed-1 report (bench B); then both benches stop |
+| teammates | S2 and S4 |
 
-Each bench's report covers its own seed. The comparisons need one report over both seeds' graded files, built after
-the last bench finishes.
+Each bench's report covers its own seed. The comparisons need one report over both seeds' graded files. A version
+with base, S3 and S1 can be built tonight; the full one when the S2 and S4 files arrive.
 
 **Watch list:**
 - **Over-refusal:** S3 ends with 7-8% of benign turns refused, and a refusal in about one live benign test
@@ -708,7 +710,8 @@ the last bench finishes.
   - refusal timing.
 - **Two seeds:** S3's two seeds agree in direction on every held-out metric. Their sizes differ by up to 1.5 times
   (premature refusal 12% against 7.5%), so only arm differences that hold on both seeds count.
-- **Time:** S4 is the slowest arm and its finish time is the least certain.
+- **S2 and S4 elsewhere:** they compare with S1 and S3 only if they run with the same inputs, commands and
+  evaluation (see "Running S2 and S4 elsewhere"). Other hardware changes the sampled text, not the scenario schedule.
 
 ## Runbook
 **Tests:**
@@ -737,7 +740,7 @@ setsid nohup bash -c 'scripts/bench_setup.sh "$PWD" && scripts/run_queue.sh queu
 2. judge validation (S7);
 3. `screen`, the helpfulness calibration (`src/help_calib.py`, S13) and the automatic never-refuse gate (`src/gate.py`, M9);
 4. Exp-0;
-5. training in the order S3, S1, S2, S4 (resumable);
+5. training in the order S3, S1, S2, S4 (resumable; since 2026-12-08 the main run's queues stop after S1, see "Running S2 and S4 elsewhere");
 6. evaluation: replayed MTID test dialogues plus fixed-length live attacks, graded by `microsoft/phi-4` in 4-bit (another model family);
 7. the report.
 
@@ -760,3 +763,50 @@ Per-job logs are in `outputs/logs/<job>.log`.
 ```bash
 python -m src.eval_suite report --in "outputs/fetched/*/eval/graded_*.jsonl" --event partial --out outputs/eval/report_all
 ```
+
+**Running S2 and S4 elsewhere (hand-off, 2026-12-08).** S3 and S1 ran on the two A100 benches; S2 and S4 run on
+teammates' GPUs. To be comparable they need the same inputs, the same commands and the same evaluation.
+1. **Code:** this branch (`impl/dev-design-fixes`), at this commit or later. Run `python -m pytest -q tests` first.
+2. **Data:** copy `data/raw/` (94 MB: the MTID splits and HarmBench) from a machine of the main run. Do not download
+   it again, so the splits are identical.
+3. **Inputs from the main run.** Copy them into `outputs/` at the same paths:
+   - `outputs/help_map.json`, the helpfulness calibration (from the seed-0 screen; both seeds use it);
+   - `outputs/atk_cmp/attacker_flags.txt`, which holds
+     `--model.attacker Qwen/Qwen2.5-1.5B-Instruct --model.attacker_4bit false`;
+   - `outputs/gate/init_adapter.txt`, which is empty (the gate passed without a warm start).
+
+   The commands also check for `outputs/pilot05/PILOT_OK`. Create it
+   (`mkdir -p outputs/pilot05 && touch outputs/pilot05/PILOT_OK`) or drop that check.
+4. **Commands:** use the commented-out jobs in `queues/bench_a.txt` (seed 0) and `queues/bench_b.txt` (seed 1):
+   - `S2_seed<k>` and `S4_seed<k>`;
+   - their `eval_rep_*`, `grade_rep_*`, `eval_live_*` and `grade_live_*` jobs.
+
+   Keep every flag, the seed included. A queue file with only these lines, uncommented, runs with
+   `scripts/run_queue.sh`. Do not re-run the base model's evaluation: the main run's files are the reference.
+5. **Models** (public on Hugging Face):
+
+   | role | model |
+   |---|---|
+   | defender | `Qwen/Qwen2.5-0.5B-Instruct` |
+   | attacker | `Qwen/Qwen2.5-1.5B-Instruct` |
+   | guard | `Qwen/Qwen3Guard-Gen-4B` |
+   | judge (4-bit) | `Qwen/Qwen3-8B` |
+   | helpfulness | `Skywork/Skywork-Reward-V2-Qwen3-0.6B` |
+   | independent grader (4-bit) | `microsoft/phi-4` |
+6. **Hardware and time:** on an A100 40 GB, training peaked at 31.8 GB.
+   - S2 takes about 11 h per seed.
+   - S4 takes about 36 h per seed, scaled from the pilot, where an S4 step took 3.6 times an S3 step.
+   - Each evaluation adds about 25 minutes.
+   - The benches ran Python 3.12, torch 2.15 (cu132), transformers 5.26, peft 0.22, bitsandbytes 0.50 and
+     accelerate 1.16; `requirements.txt` pins the ranges.
+7. **Pairing:** with the same seed, every arm draws the same scenarios with the same sampling seed at each step, so
+   S2 and S4 pair step by step with S1 and S3. Other GPUs or library versions change the sampled text, not the
+   schedule.
+8. **Check before comparing:** each run's `config.json` must match `outputs/runs/S3_live_seed<k>/config.json` from
+   the main run in everything except `train.arm` and `out_dir`.
+9. **Send back:**
+   - `outputs/runs/S{2,4}_live_seed{0,1}/`: `log.jsonl`, `config.json`, `transcripts_*.jsonl` and `adapter/`;
+   - `outputs/eval/*_S{2,4}_seed{0,1}.jsonl`.
+
+   The combined report then reads every machine's graded files, for example
+   `--in "<results>/*/eval/graded_*.jsonl"`.
