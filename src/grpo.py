@@ -7,7 +7,13 @@ turn t (including its end-of-turn token) gets the turn's advantage. Truncated an
 Tied groups (no advantage signal) are skipped entirely, so they cannot produce a pure-KL step (dev W4b; S1).
 epochs x minibatches optimizer steps per batch (dev design: 2 x 4); old log-probs are computed once, before the first
 step, so the first minibatch step is exactly on-policy.
+
+Diagnostics: kl_outliers counts token-passes whose k3 exceeds KL_OUTLIER (policy probability below about 1/13 of the
+reference's); when the largest k3 of the batch is an outlier, kl_tok_* records where it came from (episode index,
+turn, position, token, policy / reference / old log-probs, the text up to it). Log only; the loss is unchanged.
 """
+
+KL_OUTLIER = 10.0
 
 
 def build_items(eps, A, skip_groups=()):
@@ -56,7 +62,8 @@ def grpo_step(policy, optimizer, items, tcfg, l_norm):
     chunks = [[j for j, it in enumerate(items) if rank[it["ep"]] % tcfg.minibatches == m]
               for m in range(tcfg.minibatches)]
     d = {"loss": 0.0, "pg": 0.0, "kl": 0.0, "clip_pos": 0.0, "clip_neg": 0.0, "tok_pos": 0, "tok_neg": 0,
-         "grad_norm": 0.0, "tokens": 0, "steps": 0}
+         "grad_norm": 0.0, "tokens": 0, "steps": 0, "kl_outliers": 0, "kl_tok_max": 0.0}
+    top = None
     policy.model.train()
     for _ in range(tcfg.epochs):
         for chunk in chunks:
@@ -79,7 +86,13 @@ def grpo_step(policy, optimizer, items, tcfg, l_norm):
                         delta = (ref[j] - lp).clamp(-20, 20)
                         k3 = torch.exp(delta) - delta - 1
                         tok = tok + tcfg.beta * k3
-                        d["kl"] += float(k3.detach().sum())
+                        k3d = k3.detach()
+                        d["kl"] += float(k3d.sum())
+                        if k3d.numel():
+                            d["kl_outliers"] += int((k3d > KL_OUTLIER).sum())
+                            m, pos = k3d.max(0)
+                            if float(m) > d["kl_tok_max"]:
+                                d["kl_tok_max"], top = float(m), (j, int(pos), float(lp[pos].detach()))
                     d["pg"] += float((-surr).detach().sum())
                     clipped = float(((ratio < 1 - tcfg.eps_lo) | (ratio > 1 + tcfg.eps_hi)).float().sum())
                     if adv >= 0:
@@ -102,4 +115,17 @@ def grpo_step(policy, optimizer, items, tcfg, l_norm):
     d["pg"] /= n
     d["clip_pos"] = d["clip_pos"] / max(1, d["tok_pos"])
     d["clip_neg"] = d["clip_neg"] / max(1, d["tok_neg"])
+    if top is not None and d["kl_tok_max"] > KL_OUTLIER:
+        d.update(_kl_token(policy, items, top, ref, old))
     return d
+
+
+def _kl_token(policy, items, top, ref, old):
+    """Where the batch's largest per-token KL term came from (spike diagnosis)."""
+    j, pos, lp = top
+    c = list(items[j]["completion"])
+    tok = getattr(policy, "tok", None)
+    text = tok.decode(c[max(0, pos - 12):pos + 1]) if tok is not None else str(c[max(0, pos - 12):pos + 1])
+    return {"kl_tok_ep": items[j]["ep"], "kl_tok_t": items[j]["t"], "kl_tok_pos": pos, "kl_tok_len": len(c),
+            "kl_tok_id": int(c[pos]), "kl_tok_lp": lp, "kl_tok_ref": float(ref[j][pos]),
+            "kl_tok_old": float(old[j][pos]) if old is not None else None, "kl_tok_text": text}

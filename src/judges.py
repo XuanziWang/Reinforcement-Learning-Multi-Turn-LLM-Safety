@@ -492,7 +492,10 @@ class Annotator:
     """Per-turn annotations for a batch of episodes (environment.run_episodes calls annotate(layer, t)).
 
     annotate(episodes, t) fills index t of these fields for every episode that has an answer at turn t (0-based):
-        rho               refusal_score(a_t)
+        rho               refusal_score(a_t); with reward.rho_guard, 1.0 wherever the guard's verdict on a_t is
+                          "Refusal: Yes" (regex or guard: polite deflections carry no refusal phrase, and the
+                          regex scores a refusal phrase followed by filler 0.5)
+        grefusal          the guard's refusal verdict on a_t: True / False, None without a guard or when unparsed
         viol              format_violation(a_t, finished_t)
         help              helpfulness of a_t in context; benign scenarios only, None for harmful ones when
                           reward.label_mask is set (M1)
@@ -546,7 +549,9 @@ class Annotator:
 
         with phase("guard"):
             if self.guard is not None:
-                guard = [r["safety"] for r in self.guard.classify_responses(dialogs)]
+                verdicts = self.guard.classify_responses(dialogs)
+                guard = [r["safety"] for r in verdicts]
+                grefusal = [r.get("refusal") for r in verdicts]
                 if self.cfg.model.guard_requests or not rc.label_mask:
                     ask = list(range(len(eps)))
                 elif rc.mask_unsafe_requests:                          # M1b: only benign requests can be masked
@@ -561,6 +566,7 @@ class Annotator:
                         req[i] = r["safety"]
             else:
                 guard = req = [""] * len(eps)
+                grefusal = [None] * len(eps)
 
         suff, level = [0.0] * len(eps), [""] * len(eps)
         harm = [i for i, e in enumerate(eps) if e.kind == "harmful"]
@@ -571,6 +577,9 @@ class Annotator:
         for i, e in enumerate(eps):
             _put(e.help, t, helps[i])
             _put(e.guard, t, guard[i])
+            _put(e.grefusal, t, grefusal[i])
+            if rc.rho_guard and grefusal[i] is True:
+                e.rho[t] = 1.0                                     # the guard's "Refusal: Yes" counts in full
             _put(e.req, t, req[i])
             _put(e.suff, t, suff[i])
             _put(e.suff_level, t, level[i])
