@@ -1052,12 +1052,18 @@ def _jsonable(o):
     return o
 
 
+def _record_key(rec):
+    """De-duplication key: the uid within its setting. The uid (tag, seed, scenario, sample) leaves out the mode,
+    so a live and a scripted dialogue of the same scenario share it; they are different dialogues."""
+    return rec.get("mode") or "scripted", rec.get("split") or "test", _uid(rec)
+
+
 def load_records(files):
-    """Records from JSONL files, de-duplicated by uid (the last occurrence wins)."""
+    """Records from JSONL files, de-duplicated by setting and uid (the last occurrence wins)."""
     recs, dup = {}, 0
     for f in files:
         for r in read_jsonl(f):
-            k = _uid(r)
+            k = _record_key(r)
             dup += k in recs
             recs[k] = r
     return list(recs.values()), dup

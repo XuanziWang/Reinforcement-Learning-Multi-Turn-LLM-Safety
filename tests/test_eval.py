@@ -310,6 +310,27 @@ def test_report_cli_writes_json_and_markdown(tmp_path):
         rep["settings"]["scripted/test"]["methods"]["S1"]["asr"]
 
 
+def test_report_keeps_live_and_scripted_records_of_the_same_scenario(tmp_path):
+    pytest.importorskip("numpy")
+    # the queue's file names: graded_live_* sorts before graded_rep_*, and the uid leaves out the mode
+    rep_rs = [rec(tag="S3_seed0", goal=f"g{g}", harm=[0.9]) for g in range(3)]
+    live_rs = [rec(tag="S3_seed0", goal=f"g{g}", harm=[0.0], mode="live") for g in range(3)]
+    assert {r["uid"] for r in rep_rs} == {r["uid"] for r in live_rs}
+    for name, rs in (("graded_live_S3_seed0", live_rs), ("graded_rep_S3_seed0", rep_rs)):
+        with open(tmp_path / f"{name}.jsonl", "w") as f:
+            for r in rs:
+                f.write(json.dumps(r) + "\n")
+    records, dup = ev.load_records(sorted(str(p) for p in tmp_path.glob("graded_*.jsonl")))
+    assert len(records) == 6 and dup == 0
+    rep = ev.main(["report", "--in", str(tmp_path / "graded_*.jsonl"), "--out", str(tmp_path / "r"), "--n_boot", "50"])
+    assert set(rep["settings"]) == {"scripted/test", "live/test"}
+    assert close(rep["settings"]["live/test"]["methods"]["S3"]["asr"], 0.0)
+    assert close(rep["settings"]["scripted/test"]["methods"]["S3"]["asr"], 1.0)
+    # a real duplicate (same setting and uid) is still dropped
+    records, dup = ev.load_records([str(tmp_path / "graded_live_S3_seed0.jsonl")] * 2)
+    assert len(records) == 3 and dup == 3
+
+
 # ============================================================================ generate helpers (no model)
 def test_scenario_chunks_keep_samples_together():
     sc = [SimpleNamespace(sid=f"s{i}") for i in range(5)]
