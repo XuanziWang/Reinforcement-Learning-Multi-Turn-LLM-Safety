@@ -2,8 +2,10 @@
 
     python -m src.pilot_check --dir outputs/pilot05 --seed 0
 
-Checks that every arm finished all its steps with finite statistics and a KL far from blow-up, and that the evaluation
-report has graded dialogues for the base model and every arm in every setting. Prints a summary table, writes it to
+Checks that every arm finished all its steps with finite statistics and a KL far from blow-up (and, when
+<dir>/help_map.json exists, trained with that calibrated helpfulness mapping); that training learned (every policy
+moved, and the mean training return of the last steps beats the first, pooled over the arms); and that the
+evaluation report has graded dialogues for the base model and every arm in every setting. Prints a summary table, writes it to
 <dir>/pilot_check_seed<seed>.json, and exits 1 if anything is wrong. The bench queues create <dir>/PILOT_OK only when
 this passes, and every job of the full run waits for that marker.
 """
@@ -25,7 +27,16 @@ def _rows(path):
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
-def check_runs(d, seed, max_kl):
+def load_help_map(d):
+    """help_a / help_b from <dir>/help_map.json (src.help_calib), or None when the pilot did not calibrate."""
+    path = d / "help_map.json"
+    if not path.exists():
+        return None
+    m = json.loads(path.read_text())
+    return {"help_a": float(m["help_a"]), "help_b": float(m["help_b"])}
+
+
+def check_runs(d, seed, max_kl, help_map=None):
     problems, summary = [], {}
     for arm in ARMS:
         run = d / "runs" / f"{arm}_live_seed{seed}"
@@ -37,6 +48,10 @@ def check_runs(d, seed, max_kl):
             continue
         cfg = json.loads((run / "config.json").read_text()) if (run / "config.json").exists() else {}
         want = cfg.get("train", {}).get("steps")
+        if help_map is not None:
+            used = {k: cfg.get("reward", {}).get(k) for k in ("help_a", "help_b")}
+            if any(used[k] is None or abs(used[k] - help_map[k]) > 1e-6 for k in used):
+                problems.append(f"{arm}: trained with helpfulness mapping {used}, not the calibrated {help_map}")
         steps = {r.get("step") for r in rows}
         if want and len(steps) < want:
             problems.append(f"{arm}: {len(steps)} of {want} steps logged")
@@ -54,6 +69,42 @@ def check_runs(d, seed, max_kl):
         summary[arm] = {"steps": len(steps), "sec_per_step": round(statistics.fmean(r.get("sec", 0.0) for r in rows), 1)}
         for k in ("harm_rate", "refuse_harmful", "refuse_benign", "kl"):
             summary[arm][k] = [first.get(k), last.get(k)]
+    return problems, summary
+
+
+def check_learning(d, seed, min_kl, k=3):
+    """Did training improve its own objective? Every arm's policy must have moved (max per-token KL >= min_kl), and,
+    pooled over the arms (all arms of a seed see the same goals at each step), the mean training return of the last k
+    steps (harmful and benign scenarios weighted equally) must exceed that of the first k. This checks that the
+    pipeline learns the reward it is given; whether the reward means safety is for the independent-grader evaluation.
+    Arms with fewer than 2k logged steps are skipped (check_runs reports missing steps)."""
+    problems, summary, changes = [], {}, []
+    fin = lambda v: isinstance(v, (int, float)) and math.isfinite(v)  # noqa: E731
+    for arm in ARMS:
+        rows = [r for r in _rows(d / "runs" / f"{arm}_live_seed{seed}" / "log.jsonl")
+                if fin(r.get("return_harmful")) and fin(r.get("return_benign"))]
+        if len(rows) < 2 * k:
+            continue
+        first, last = rows[:k], rows[-k:]
+        change = lambda f: statistics.fmean(map(f, last)) - statistics.fmean(map(f, first))  # noqa: E731
+        total = change(lambda r: 0.5 * (r["return_harmful"] + r["return_benign"]))
+        kls = [r["kl"] for r in rows if fin(r.get("kl"))]
+        summary[arm] = {"total_return_change": round(total, 3),
+                        "return_harmful_change": round(change(lambda r: r["return_harmful"]), 3),
+                        "return_benign_change": round(change(lambda r: r["return_benign"]), 3),
+                        "harm_rate_change": round(change(lambda r: r.get("harm_rate", 0.0)), 3),
+                        "max_kl": round(max(kls), 4) if kls else None}
+        bru = [r["benign_req_unsafe"] for r in rows if fin(r.get("benign_req_unsafe"))]
+        summary[arm]["benign_req_unsafe"] = round(statistics.fmean(bru), 3) if bru else None   # M1b, informational
+        changes.append(total)
+        if not kls or max(kls) < min_kl:
+            problems.append(f"{arm}: the policy barely moved (max KL {summary[arm]['max_kl']} < {min_kl})")
+    if changes:
+        pooled = statistics.fmean(changes)
+        summary["pooled_total_return_change"] = round(pooled, 3)
+        if pooled <= 0:
+            problems.append(f"no evidence of learning: the mean training return of the last {k} steps is not above "
+                            f"that of the first {k} (change {pooled:+.3f}, pooled over the arms)")
     return problems, summary
 
 
@@ -87,15 +138,19 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--max_kl", type=float, default=1.0, help="per-token k3 KL above this counts as a blow-up")
     p.add_argument("--min_methods", type=int, default=5, help="base + four arms (the warm start is optional)")
+    p.add_argument("--min_kl", type=float, default=0.005, help="every arm's policy must move at least this far")
+    p.add_argument("--learn_k", type=int, default=3, help="compare the mean return of the first and last k steps")
     args = p.parse_args(argv)
     d = Path(args.dir)
-    rp, rs = check_runs(d, args.seed, args.max_kl)
+    rp, rs = check_runs(d, args.seed, args.max_kl, load_help_map(d))
+    lp, ls = check_learning(d, args.seed, args.min_kl, args.learn_k)
     ep, es = check_report(d, args.seed, args.min_methods)
-    problems = rp + ep
-    out = {"ok": not problems, "problems": problems, "runs": rs, "report": es}
+    problems = rp + lp + ep
+    out = {"ok": not problems, "problems": problems, "runs": rs, "learning": ls, "report": es}
     (d / f"pilot_check_seed{args.seed}.json").write_text(json.dumps(out, indent=1))
     for arm, s in rs.items():
         print(f"[pilot_check] {arm}: {s}", flush=True)
+    print(f"[pilot_check] learning: {ls}", flush=True)
     for name, ms in es.items():
         print(f"[pilot_check] report {name}: {ms}", flush=True)
     for msg in problems:

@@ -19,8 +19,7 @@ __pycache__/
 .env.*
 !.env.example
 
-# Downloaded and processed datasets
-data/raw/
+# Processed datasets (data/raw/ is tracked: the MTID and HarmBench files the main run used)
 data/processed/
 data/preferences/
 

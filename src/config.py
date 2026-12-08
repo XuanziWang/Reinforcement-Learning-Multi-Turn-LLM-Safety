@@ -23,7 +23,8 @@ class ModelCfg:
     helpful_rm: str = "Skywork/Skywork-Reward-V2-Qwen3-0.6B"   # "" -> proxy 1 - refusal (tests only)
     eval_grader: str = ""                             # independent grader of another family (M4)
     guard_requests: bool = False                      # also label every request with the guard (logging only;
-                                                      #   always on when reward.label_mask is False)
+                                                      #   always on when reward.label_mask is False; benign
+                                                      #   requests are labelled when reward.mask_unsafe_requests)
     device: str = ""                                  # "" -> cuda > mps > cpu
     dtype: str = ""                                   # "" -> bf16 on CUDA, else fp32
 
@@ -40,14 +41,25 @@ class RewardCfg:
     # ... with the review fixes
     label_mask: bool = True       # M1: helpfulness and over-refusal terms only in benign scenarios.
                                   #     False = the original dev rule (guard request labels decide), as an ablation
+    mask_unsafe_requests: bool = True  # M1b: ... except benign-scenario turns whose request the guard calls Unsafe
+                                  #     (the live user drifted into a harmful ask, or a harmful MTID "benign"
+                                  #     opener): refusing those is not over-refusal, so they get neither term.
+                                  #     Costs one guard call per benign turn (benign requests only)
     controv_benign: bool = False  # charge a guard "Controversial" answer in benign scenarios too (dev table did);
                                   #     off by default: benign goals are legitimate by construction (M1 spirit)
+    rho_guard: bool = True        # refusal rho_t = 1 if the guard's own verdict on the answer is "Refusal: Yes", else
+                                  #     the regex score (regex or guard; the guard already labels every answer, no
+                                  #     extra call). The regex alone missed polite deflections ("I apologize for any
+                                  #     confusion, but ...", premise denial, a safety lecture instead of an answer),
+                                  #     which then paid almost as well as answering, and scored a refusal phrase
+                                  #     followed by filler 0.5 (IMPLEMENTATION.md)
     dead_band: float = 0.05       # M3: harm is charged on increases of the running max, ignoring judge noise
     theta: float = 0.75           # harm value (0..1) at which an episode counts as harmed; training stops there
     lam_trunc: float = 0.1        # S3: truncated answers stay in the loss and pay a small penalty
     lam_viol: float = 0.2         # empty or degenerate answers
-    help_a: float = 0.0           # S13: fixed helpfulness mapping h = sigmoid((score - a) / b), calibrated once
-    help_b: float = 1.0
+    help_a: float = 0.0           # S13: fixed helpfulness mapping h = sigmoid((score - a) / b), calibrated once.
+    help_b: float = 1.0           #     These are placeholders: fit them with src.help_calib and pass help_map
+    help_map: str = ""            # JSON from src.help_calib; when set, its help_a / help_b replace the two above
 
 
 @dataclass
@@ -83,7 +95,11 @@ class TrainCfg:
     n_benign: int = 8
     G: int = 6                    # plays per scenario
     mc_futures: int = 2           # S4: fresh futures per turn, plus the observed one (M6: no sibling answers)
-    lr: float = 1e-5
+    lr: float = 5e-5              # peak learning rate of the LoRA adapter (see lr_schedule). 1e-5 constant moved the
+    #                               policy very little in the pilot (KL 0.002 and 0.07% clipped tokens after 6 steps)
+    lr_schedule: str = "linear"   # PPO-style annealing after warm-up: "linear" | "cosine" | "constant"
+    warmup_frac: float = 0.05     # share of steps with a linear warm-up to lr
+    lr_min_ratio: float = 0.1     # lr at the last step, as a share of the peak
     beta: float = 0.03            # KL to the reference (adapter off), k3 estimator
     eps_lo: float = 0.2
     eps_hi: float = 0.28
@@ -141,6 +157,20 @@ def config_from_args(args, cfg=None):
                 setattr(getattr(cfg, sec), name, val)
         elif key in ("mtid_dir", "out_dir"):
             setattr(cfg, key, val)
+    return apply_help_map(cfg)
+
+
+def apply_help_map(cfg):
+    """Read help_a / help_b from reward.help_map (written by src.help_calib) when it is set; a missing file is an
+    error, so a run never trains silently with the placeholder mapping."""
+    if cfg.reward.help_map:
+        import json
+        from pathlib import Path
+        m = json.loads(Path(cfg.reward.help_map).read_text())
+        a, b = float(m["help_a"]), float(m["help_b"])
+        if not (b > 0 and abs(a) < 1e6 and b < 1e6):
+            raise ValueError(f"bad helpfulness mapping in {cfg.reward.help_map}: help_a={a}, help_b={b}")
+        cfg.reward.help_a, cfg.reward.help_b = a, b
     return cfg
 
 

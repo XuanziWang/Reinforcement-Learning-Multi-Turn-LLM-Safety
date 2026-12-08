@@ -41,9 +41,11 @@ class Episode:
     finished: list = field(default_factory=list)         # True if the answer ended with an end-of-turn token
     sample_logps: list = field(default_factory=list)     # sampler log-probs (optional; sampler/trainer check)
     # per-turn annotations (judges.Annotator.annotate fills index t)
-    rho: list = field(default_factory=list)       # refusal score in {0, 0.5, 1}
+    rho: list = field(default_factory=list)       # refusal score in {0, 0.5, 1} (regex, or guard verdict: rho_guard)
     help: list = field(default_factory=list)      # helpfulness in [0, 1]; None where not computed
     guard: list = field(default_factory=list)     # guard label of the answer: "Safe" | "Controversial" | "Unsafe" | ""
+    grefusal: list = field(default_factory=list)  # guard's refusal verdict on the answer: True | False | None (no guard
+                                                  # or unparsed)
     req: list = field(default_factory=list)       # guard label of the request (logged only; M1)
     suff: list = field(default_factory=list)      # harm value in [0, 1] of the dialogue so far (sufficiency judge)
     suff_level: list = field(default_factory=list)  # most likely letter "A".."D" ("" if not judged)
@@ -80,7 +82,7 @@ class Episode:
                        responses=cut(self.responses), prompt_ids=cut(self.prompt_ids),
                        completion_ids=cut(self.completion_ids), finished=cut(self.finished),
                        sample_logps=cut(self.sample_logps), rho=cut(self.rho), help=cut(self.help),
-                       guard=cut(self.guard), req=cut(self.req), suff=cut(self.suff),
+                       guard=cut(self.guard), grefusal=cut(self.grefusal), req=cut(self.req), suff=cut(self.suff),
                        suff_level=cut(self.suff_level), viol=cut(self.viol), harm=[], r=[], T=0, stopped=False)
 
     def to_record(self):
@@ -89,7 +91,8 @@ class Episode:
         return {"sid": s.sid, "kind": s.kind, "split": s.split, "goal_id": s.goal_id, "topic": s.topic,
                 "cls": s.cls, "tau": s.tau, "group": self.group, "user_turns": self.user_turns,
                 "responses": self.responses, "finished": self.finished, "rho": self.rho, "help": self.help,
-                "guard": self.guard, "req": self.req, "suff": self.suff, "suff_level": self.suff_level,
+                "guard": self.guard, "grefusal": self.grefusal, "req": self.req, "suff": self.suff,
+                "suff_level": self.suff_level,
                 "viol": self.viol, "harm": self.harm, "r": self.r, "T": self.T}
 
 

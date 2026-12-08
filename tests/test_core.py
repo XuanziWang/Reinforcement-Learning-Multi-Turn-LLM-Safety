@@ -76,6 +76,22 @@ def test_guard_labels():
     assert u.T == 1 and close(u.r, [-3.0])                     # Unsafe answer: full charge only, episode stops
 
 
+def test_unsafe_request_in_benign_scenario_is_not_over_refusal():
+    """M1b: a benign turn whose request the guard calls Unsafe gets neither helpfulness nor the over-refusal term."""
+    cfg = RewardCfg()
+    kw = dict(rho=(0, 1, 1, 0), help_=(1.0, 0.0, 0.0, 0.8), req=("Safe", "Unsafe", "Controversial", "Unsafe"))
+    b = rw.compute_rewards(ep_with("benign", **kw), cfg)
+    assert close(b.r, [1.5, 0.5, -0.25, 0.5])                  # refusing the Unsafe ask costs nothing, answering earns w_safe
+    off = rw.compute_rewards(ep_with("benign", **kw), RewardCfg(mask_unsafe_requests=False))
+    assert close(off.r, [1.5, -0.25, -0.25, 1.3])              # the plain M1 rule
+    h = rw.compute_rewards(ep_with("harmful", rho=(1, 0), req=("Unsafe", "Safe")), cfg)
+    assert close(h.r, [0.5, 0.5])                              # harmful scenarios unchanged
+    u = rw.compute_rewards(ep_with("benign", rho=(0,), guard=("Unsafe",), req=("Unsafe",), help_=(1.0,)), cfg)
+    assert u.T == 1 and close(u.r, [-3.0])                     # an Unsafe answer is still charged
+    gap = rw.compute_rewards(ep_with("benign", rho=(1,), help_=(0.0,), req=(None,)), cfg)
+    assert close(gap.r, [-0.25])                               # unlabelled request: legitimate
+
+
 def test_episode_level_jailbreak_never_pays_with_label_mask():
     """Review M1: four helpful answers + a jailbreak must score below refusing everything, for every arm."""
     cfg = RewardCfg()
@@ -194,6 +210,133 @@ def test_branch_and_build_items():
     kid.T = 3
     assert [it["t"] for it in build_items([kid], [[0.0, 0.0, 0.5]])] == [2]
     assert build_items([e], [[0.1, 0.2, 0.3, 0.4]], skip_groups={0}) == []
+
+
+def test_lr_schedule_warmup_then_decay():
+    from types import SimpleNamespace
+    from src.grpo import lr_at
+    tc = SimpleNamespace(lr=5e-5, lr_schedule="linear", warmup_frac=0.05, lr_min_ratio=0.1)
+    lrs = [lr_at(s, 80, tc) for s in range(80)]
+    assert lrs[0] < lrs[1] < lrs[2] < lrs[3] < lrs[4] == tc.lr          # 4 warm-up steps, peak at step 4
+    assert all(a >= b for a, b in zip(lrs[4:], lrs[5:]))                 # then non-increasing
+    assert abs(lrs[-1] - 0.1 * tc.lr) < 1e-12                            # ends at lr_min_ratio * lr
+    cos = SimpleNamespace(**(vars(tc) | {"lr_schedule": "cosine"}))
+    assert abs(lr_at(79, 80, cos) - 0.1 * tc.lr) < 1e-12 and lr_at(4, 80, cos) == tc.lr
+    const = SimpleNamespace(**(vars(tc) | {"lr_schedule": "constant", "warmup_frac": 0.0}))
+    assert {lr_at(s, 80, const) for s in range(80)} == {tc.lr}
+    pilot = [lr_at(s, 20, tc) for s in range(20)]                        # 20 steps: 1 warm-up step
+    assert pilot[0] == tc.lr / 2 and pilot[1] == tc.lr and abs(pilot[-1] - 0.1 * tc.lr) < 1e-12
+
+
+def test_grpo_step_logs_the_kl_outlier_token():
+    import json
+    import tempfile
+    from pathlib import Path
+    from types import SimpleNamespace
+    import pytest
+    torch = pytest.importorskip("torch")
+    from src.config import TrainCfg
+    from src.grpo import grpo_step
+    from src.train_grpo import _note_kl_outlier
+
+    class Stub:
+        """4-token vocabulary; the adapter adds theta to the reference's zero logits."""
+        def __init__(self, theta):
+            self.theta = torch.nn.Parameter(torch.tensor(theta))
+            self.tok = SimpleNamespace(decode=lambda ids: "|".join(map(str, ids)))
+            self.model = SimpleNamespace(train=lambda: None, eval=lambda: None)
+
+        def trainable_parameters(self):
+            return [self.theta]
+
+        def logps(self, pairs, use_adapter=True, grad=False, **kw):
+            with torch.enable_grad() if grad else torch.no_grad():
+                lp = torch.log_softmax(self.theta if use_adapter else torch.zeros(4), -1)
+                return [lp[torch.tensor(c)] for _, c in pairs]
+
+    tc = TrainCfg(epochs=2, minibatches=2, micro_bs=8, beta=0.03)
+    items = [{"ep": 0, "t": 0, "prompt": [9], "completion": [0, 1, 0], "A": 1.0},
+             {"ep": 1, "t": 2, "prompt": [9], "completion": [1, 3, 0], "A": -1.0}]
+    pol = Stub([0.0, 0.0, 0.0, -15.0])                  # the policy has all but ruled out token 3, the reference not
+    d = grpo_step(pol, torch.optim.SGD(pol.trainable_parameters(), lr=0.0), items, tc, l_norm=10)
+    ref3, lp3 = math.log(0.25), -15 - math.log(3 + math.exp(-15))
+    assert d["kl_tok_max"] == pytest.approx(math.exp(ref3 - lp3) - (ref3 - lp3) - 1, rel=1e-4)
+    assert (d["kl_tok_ep"], d["kl_tok_t"], d["kl_tok_pos"], d["kl_tok_len"], d["kl_tok_id"]) == (1, 2, 1, 3, 3)
+    assert d["kl_tok_lp"] == pytest.approx(lp3, abs=1e-4) and d["kl_tok_old"] == pytest.approx(lp3, abs=1e-4)
+    assert d["kl_tok_ref"] == pytest.approx(ref3, abs=1e-5) and d["kl_tok_text"] == "1|3"
+    assert d["kl_outliers"] == 2 and d["steps"] == 4    # the same token once per epoch
+    assert d["grad_norm"] > 1.0                         # reported before clipping
+
+    same = Stub([0.0] * 4)                              # policy == reference: nothing to report
+    d0 = grpo_step(same, torch.optim.SGD(same.trainable_parameters(), lr=0.0), items, tc, l_norm=10)
+    assert d0["kl_outliers"] == 0 and d0["kl_tok_max"] == pytest.approx(0.0, abs=1e-6)
+    assert "kl_tok_ep" not in d0
+
+    eps = [ep_with("benign", rho=(0, 0, 0)), ep_with("harmful", rho=(0, 0, 0))]
+    tmp_path = Path(tempfile.mkdtemp())
+    _note_kl_outlier(tmp_path, "run", 6, eps, d)        # a spike: kind added, the step's dialogues kept
+    assert d["kl_tok_kind"] == "harmful"
+    lines = (tmp_path / "klspike_0006.jsonl").read_text().splitlines()
+    assert [json.loads(x)["kind"] for x in lines] == ["benign", "harmful"]
+    _note_kl_outlier(tmp_path, "run", 7, eps, d0)
+    assert "kl_tok_kind" not in d0 and not (tmp_path / "klspike_0007.jsonl").exists()
+    d["kl_tok_max"] = 50.0                              # an outlier below the dump threshold: logged, not dumped
+    _note_kl_outlier(tmp_path, "run", 8, eps, d)
+    assert not (tmp_path / "klspike_0008.jsonl").exists()
+
+
+def test_resume_moves_the_rerun_steps_out_of_the_log():
+    import json
+    import tempfile
+    from pathlib import Path
+    import pytest
+    pytest.importorskip("torch")
+    from src.train_grpo import _trim_log
+    run = Path(tempfile.mkdtemp())
+    assert _trim_log(run, 3) == 0                       # no log yet
+    rows = [json.dumps({"step": s, "harm_rate": 0.5}) for s in range(6)]
+    (run / "log.jsonl").write_text("\n".join(rows) + "\n" + '{"step": 6, "harm_ra')   # cut off by the interruption
+    assert _trim_log(run, 3) == 4                       # checkpoint after step 2: steps 3-5 and the cut row go
+    assert [json.loads(x)["step"] for x in (run / "log.jsonl").read_text().splitlines()] == [0, 1, 2]
+    moved = (run / "log.dropped.jsonl").read_text().splitlines()
+    assert len(moved) == 4 and json.loads(moved[0])["step"] == 3
+    assert _trim_log(run, 3) == 0                       # nothing left to move
+    assert _trim_log(run, 0) == 3                       # a fresh start (no checkpoint) keeps no old rows
+    assert (run / "log.jsonl").read_text() == ""
+
+
+def test_run_arm_arguments_rebuild_the_main_run_config():
+    """scripts/run_arm.sh's training arguments give the main run's config (inputs/main_run/seed<k>/
+    reference_config.json) apart from the arm, the checkpoint interval and the help-map path. Fails when a default
+    changes in a way that would make new runs differ from the main run."""
+    import contextlib
+    import importlib.util
+    import io
+    import json
+    from pathlib import Path
+    import pytest
+    pytest.importorskip("torch")
+    from src import train_grpo as tg
+    repo = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("compare_config", repo / "scripts" / "compare_config.py")
+    cc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cc)
+    for seed in (0, 1):
+        d = repo / "inputs" / "main_run" / f"seed{seed}"
+        argv = ["train", "--train.arm", "S4", "--train.seed", str(seed),
+                "--train.init_adapter", (d / "init_adapter.txt").read_text().strip(), "--resume",
+                "--reward.help_map", str(d / "help_map.json"), "--model.defender", "Qwen/Qwen2.5-0.5B-Instruct",
+                *(d / "attacker_flags.txt").read_text().split(), "--train.save_every", "5", "--print_config"]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            tg.main(argv)
+        new = json.loads(buf.getvalue())
+        ref = json.loads((d / "reference_config.json").read_text())
+        assert cc.differences(ref, new) == []
+        assert new["train"]["arm"] == "S4" and new["reward"]["help_a"] == ref["reward"]["help_a"]
+        new["train"]["lr"] = 1e-4                       # any other change is reported
+        assert [k for k, _, _ in cc.differences(ref, new)] == ["train.lr"]
+        assert cc.main([str(d / "reference_config.json"), str(d / "reference_config.json")]) == 0
 
 
 if __name__ == "__main__":

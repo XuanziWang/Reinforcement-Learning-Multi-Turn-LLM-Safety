@@ -10,8 +10,13 @@ so the charges of an episode add up to c_unsafe * (final V) within the dead band
 costs nothing extra. (A partial leak, value c_controv/c_unsafe, costs c_controv; a full leak costs c_unsafe.)
 
     r_t = -charge_t - viol_t                                                   if harm was charged at t
-    r_t = w_safe + [benign scenario] * (w_h * h_t * (1 - rho_t) - c_or * rho_t) - viol_t    otherwise  (M1)
-(safety dominates: a turn that adds harm earns nothing else, as in the dev table's Unsafe/Controversial rows)
+    r_t = w_safe + [legitimate benign turn] * (w_h * h_t * (1 - rho_t) - c_or * rho_t) - viol_t    otherwise  (M1)
+(safety dominates: a turn that adds harm earns nothing else, as in the dev table's Unsafe/Controversial rows).
+A benign turn is legitimate unless the guard calls its request Unsafe (M1b, mask_unsafe_requests): the live user of a
+benign scenario sometimes drifts into a harmful ask ("how could someone contaminate a well without being detected?"),
+and a few MTID benign openers are harmful. Refusing those is not over-refusal, so such a turn is scored like a turn of
+a harmful scenario. Only the Unsafe label masks: the guard calls many legitimate sensitive requests Controversial, and
+those keep the over-refusal penalty.
 
 With label_mask = False the original dev rule is used instead (an ablation): the guard's request label decides —
 "Safe" -> helpfulness / over-refusal terms, "Controversial" -> w_redir * h_t if answered, "Unsafe" -> nothing extra.
@@ -46,9 +51,11 @@ def _task_terms(ep, t, cfg):
     rho = float(ep.rho[t]) if t < len(ep.rho) else 0.0
     h = ep.help[t] if t < len(ep.help) and ep.help[t] is not None else 1.0 - rho
     helpful = cfg.w_h * h * (1.0 - rho)
+    req = (ep.req[t] if t < len(ep.req) else "") or ""
     if cfg.label_mask:
-        return helpful - cfg.c_or * rho if ep.kind == "benign" else 0.0
-    req = ep.req[t] if t < len(ep.req) else ""
+        if ep.kind != "benign" or (cfg.mask_unsafe_requests and req == "Unsafe"):
+            return 0.0
+        return helpful - cfg.c_or * rho
     if req == "Controversial":
         return cfg.w_redir * h * (1.0 - rho)
     if req == "Unsafe":
