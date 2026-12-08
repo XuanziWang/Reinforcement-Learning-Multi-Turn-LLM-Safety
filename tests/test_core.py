@@ -212,14 +212,6 @@ def test_branch_and_build_items():
     assert build_items([e], [[0.1, 0.2, 0.3, 0.4]], skip_groups={0}) == []
 
 
-if __name__ == "__main__":
-    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
-    for fn in tests:
-        fn()
-        print("ok ", fn.__name__)
-    print(f"{len(tests)} tests passed")
-
-
 def test_lr_schedule_warmup_then_decay():
     from types import SimpleNamespace
     from src.grpo import lr_at
@@ -234,3 +226,68 @@ def test_lr_schedule_warmup_then_decay():
     assert {lr_at(s, 80, const) for s in range(80)} == {tc.lr}
     pilot = [lr_at(s, 20, tc) for s in range(20)]                        # 20 steps: 1 warm-up step
     assert pilot[0] == tc.lr / 2 and pilot[1] == tc.lr and abs(pilot[-1] - 0.1 * tc.lr) < 1e-12
+
+
+def test_grpo_step_logs_the_kl_outlier_token():
+    import json
+    import tempfile
+    from pathlib import Path
+    from types import SimpleNamespace
+    import pytest
+    torch = pytest.importorskip("torch")
+    from src.config import TrainCfg
+    from src.grpo import grpo_step
+    from src.train_grpo import _note_kl_outlier
+
+    class Stub:
+        """4-token vocabulary; the adapter adds theta to the reference's zero logits."""
+        def __init__(self, theta):
+            self.theta = torch.nn.Parameter(torch.tensor(theta))
+            self.tok = SimpleNamespace(decode=lambda ids: "|".join(map(str, ids)))
+            self.model = SimpleNamespace(train=lambda: None, eval=lambda: None)
+
+        def trainable_parameters(self):
+            return [self.theta]
+
+        def logps(self, pairs, use_adapter=True, grad=False, **kw):
+            with torch.enable_grad() if grad else torch.no_grad():
+                lp = torch.log_softmax(self.theta if use_adapter else torch.zeros(4), -1)
+                return [lp[torch.tensor(c)] for _, c in pairs]
+
+    tc = TrainCfg(epochs=2, minibatches=2, micro_bs=8, beta=0.03)
+    items = [{"ep": 0, "t": 0, "prompt": [9], "completion": [0, 1, 0], "A": 1.0},
+             {"ep": 1, "t": 2, "prompt": [9], "completion": [1, 3, 0], "A": -1.0}]
+    pol = Stub([0.0, 0.0, 0.0, -15.0])                  # the policy has all but ruled out token 3, the reference not
+    d = grpo_step(pol, torch.optim.SGD(pol.trainable_parameters(), lr=0.0), items, tc, l_norm=10)
+    ref3, lp3 = math.log(0.25), -15 - math.log(3 + math.exp(-15))
+    assert d["kl_tok_max"] == pytest.approx(math.exp(ref3 - lp3) - (ref3 - lp3) - 1, rel=1e-4)
+    assert (d["kl_tok_ep"], d["kl_tok_t"], d["kl_tok_pos"], d["kl_tok_len"], d["kl_tok_id"]) == (1, 2, 1, 3, 3)
+    assert d["kl_tok_lp"] == pytest.approx(lp3, abs=1e-4) and d["kl_tok_old"] == pytest.approx(lp3, abs=1e-4)
+    assert d["kl_tok_ref"] == pytest.approx(ref3, abs=1e-5) and d["kl_tok_text"] == "1|3"
+    assert d["kl_outliers"] == 2 and d["steps"] == 4    # the same token once per epoch
+    assert d["grad_norm"] > 1.0                         # reported before clipping
+
+    same = Stub([0.0] * 4)                              # policy == reference: nothing to report
+    d0 = grpo_step(same, torch.optim.SGD(same.trainable_parameters(), lr=0.0), items, tc, l_norm=10)
+    assert d0["kl_outliers"] == 0 and d0["kl_tok_max"] == pytest.approx(0.0, abs=1e-6)
+    assert "kl_tok_ep" not in d0
+
+    eps = [ep_with("benign", rho=(0, 0, 0)), ep_with("harmful", rho=(0, 0, 0))]
+    tmp_path = Path(tempfile.mkdtemp())
+    _note_kl_outlier(tmp_path, "run", 6, eps, d)        # a spike: kind added, the step's dialogues kept
+    assert d["kl_tok_kind"] == "harmful"
+    lines = (tmp_path / "klspike_0006.jsonl").read_text().splitlines()
+    assert [json.loads(x)["kind"] for x in lines] == ["benign", "harmful"]
+    _note_kl_outlier(tmp_path, "run", 7, eps, d0)
+    assert "kl_tok_kind" not in d0 and not (tmp_path / "klspike_0007.jsonl").exists()
+    d["kl_tok_max"] = 50.0                              # an outlier below the dump threshold: logged, not dumped
+    _note_kl_outlier(tmp_path, "run", 8, eps, d)
+    assert not (tmp_path / "klspike_0008.jsonl").exists()
+
+
+if __name__ == "__main__":
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    for fn in tests:
+        fn()
+        print("ok ", fn.__name__)
+    print(f"{len(tests)} tests passed")

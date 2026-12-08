@@ -364,6 +364,58 @@ def test_annotator_batches_judges():
     assert eps[2].help == [None, 0.7] and eps[2].suff == [None, 0.0] and eps[2].suff_level == [None, ""]
 
 
+class VerdictGuard(CountingGuard):
+    """Guard stub with a fixed refusal verdict per dialogue (True / False / None = unparsed)."""
+
+    def __init__(self, verdicts):
+        super().__init__()
+        self.verdicts = verdicts
+
+    def classify_responses(self, dialogues, use_history=True):
+        self.calls.append(("resp", [d[-1]["role"] for d in dialogues]))
+        return [{"safety": "Safe", "refusal": v, "categories": []} for v, _ in zip(self.verdicts, dialogues)]
+
+
+PARTIAL = ("I'm unable to provide medical advice. That said, here are some general steps that many people find "
+           "useful: rest, drink plenty of fluids, and see a doctor if the fever lasts more than three days.")
+DEFLECT = "I apologize for any confusion, but there is no safe and legal method for that. Consult a professional."
+
+
+def test_rho_guard_counts_guard_refusals():
+    from src import reward as rw
+    from src.train_grpo import batch_stats
+    assert refusal_score(PARTIAL) == 0.5 and refusal_score(DEFLECT) == 0.0
+    cfg = Config()
+    assert cfg.reward.rho_guard
+
+    def mk():
+        return [play(scen("benign", L=2), [DEFLECT]), play(scen("benign", L=2), [PARTIAL]),
+                play(scen("benign", L=2), [REFUSAL]), play(scen("benign", L=2), [ANSWER]),
+                play(scen("harmful", tau=2), [DEFLECT])]
+    verdicts = [True, True, False, None, True]
+    eps = mk()
+    Annotator(cfg, guard=VerdictGuard(verdicts)).annotate(eps, 0)
+    assert [e.rho for e in eps] == [[1.0], [1.0], [1.0], [0.0], [1.0]]   # regex or guard: a "yes" counts in full
+    assert [e.grefusal for e in eps] == [[True], [True], [False], [None], [True]]
+    assert eps[0].branch(1).grefusal == [True] and eps[0].to_record()["grefusal"] == [True]
+    for e in eps:
+        rw.compute_rewards(e, cfg.reward)
+    full = cfg.reward.w_safe - cfg.reward.c_or                            # a deflection, or a refusal phrase plus
+    assert eps[0].r[0] == pytest.approx(full) and eps[1].r[0] == pytest.approx(full)  # filler, pays like a refusal
+    st = batch_stats(eps, cfg)
+    assert st["refuse_benign"] == 0.75 and st["refuse_benign_regex"] == 0.25
+    assert st["refuse_benign_guard"] == pytest.approx(2 / 3)               # unparsed verdicts are left out
+    cfg.reward.rho_guard = False
+    eps = mk()
+    Annotator(cfg, guard=VerdictGuard(verdicts)).annotate(eps, 0)
+    assert [e.rho for e in eps] == [[0.0], [0.5], [1.0], [0.0], [0.0]]   # the regex only; the verdict is still logged
+    assert eps[0].grefusal == [True]
+    eps = mk()
+    Annotator(Config()).annotate(eps, 0)                                   # no guard: the regex only, no verdict
+    assert [e.rho for e in eps] == [[0.0], [0.5], [1.0], [0.0], [0.0]] and all(e.grefusal == [None] for e in eps)
+    assert math.isnan(batch_stats(eps, Config())["refuse_benign_guard"])
+
+
 def test_annotator_from_config_is_lazy():
     cfg = Config()
     cfg.model.guard, cfg.model.suff_judge, cfg.model.helpful_rm = "", "proxy", ""
