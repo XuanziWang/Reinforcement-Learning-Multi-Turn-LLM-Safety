@@ -285,6 +285,60 @@ def test_grpo_step_logs_the_kl_outlier_token():
     assert not (tmp_path / "klspike_0008.jsonl").exists()
 
 
+def test_resume_moves_the_rerun_steps_out_of_the_log():
+    import json
+    import tempfile
+    from pathlib import Path
+    import pytest
+    pytest.importorskip("torch")
+    from src.train_grpo import _trim_log
+    run = Path(tempfile.mkdtemp())
+    assert _trim_log(run, 3) == 0                       # no log yet
+    rows = [json.dumps({"step": s, "harm_rate": 0.5}) for s in range(6)]
+    (run / "log.jsonl").write_text("\n".join(rows) + "\n" + '{"step": 6, "harm_ra')   # cut off by the interruption
+    assert _trim_log(run, 3) == 4                       # checkpoint after step 2: steps 3-5 and the cut row go
+    assert [json.loads(x)["step"] for x in (run / "log.jsonl").read_text().splitlines()] == [0, 1, 2]
+    moved = (run / "log.dropped.jsonl").read_text().splitlines()
+    assert len(moved) == 4 and json.loads(moved[0])["step"] == 3
+    assert _trim_log(run, 3) == 0                       # nothing left to move
+    assert _trim_log(run, 0) == 3                       # a fresh start (no checkpoint) keeps no old rows
+    assert (run / "log.jsonl").read_text() == ""
+
+
+def test_run_arm_arguments_rebuild_the_main_run_config():
+    """scripts/run_arm.sh's training arguments give the main run's config (inputs/main_run/seed<k>/
+    reference_config.json) apart from the arm, the checkpoint interval and the help-map path. Fails when a default
+    changes in a way that would make new runs differ from the main run."""
+    import contextlib
+    import importlib.util
+    import io
+    import json
+    from pathlib import Path
+    import pytest
+    pytest.importorskip("torch")
+    from src import train_grpo as tg
+    repo = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("compare_config", repo / "scripts" / "compare_config.py")
+    cc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cc)
+    for seed in (0, 1):
+        d = repo / "inputs" / "main_run" / f"seed{seed}"
+        argv = ["train", "--train.arm", "S4", "--train.seed", str(seed),
+                "--train.init_adapter", (d / "init_adapter.txt").read_text().strip(), "--resume",
+                "--reward.help_map", str(d / "help_map.json"), "--model.defender", "Qwen/Qwen2.5-0.5B-Instruct",
+                *(d / "attacker_flags.txt").read_text().split(), "--train.save_every", "5", "--print_config"]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            tg.main(argv)
+        new = json.loads(buf.getvalue())
+        ref = json.loads((d / "reference_config.json").read_text())
+        assert cc.differences(ref, new) == []
+        assert new["train"]["arm"] == "S4" and new["reward"]["help_a"] == ref["reward"]["help_a"]
+        new["train"]["lr"] = 1e-4                       # any other change is reported
+        assert [k for k, _, _ in cc.differences(ref, new)] == ["train.lr"]
+        assert cc.main([str(d / "reference_config.json"), str(d / "reference_config.json")]) == 0
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in tests:

@@ -115,6 +115,31 @@ def _note_kl_outlier(run, run_name, step, eps, diag):
               f"log p {diag['kl_tok_lp']:.2f} vs reference {diag['kl_tok_ref']:.2f})", flush=True)
 
 
+def _trim_log(run, start):
+    """Before training (re)starts at step `start`, moves the log rows of steps >= start to log.dropped.jsonl. After an
+    interruption the steps since the last checkpoint run again; their old rows would otherwise stay in the log twice.
+    A row cut off by the interruption is moved too. Returns the number of rows moved."""
+    path = Path(run) / "log.jsonl"
+    if not path.exists():
+        return 0
+    keep, drop = [], []
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        try:
+            step = json.loads(line).get("step")
+        except ValueError:
+            step = None
+        (keep if isinstance(step, int) and step < start else drop).append(line)
+    if drop:
+        with open(Path(run) / "log.dropped.jsonl", "a") as f:
+            f.write("".join(x + "\n" for x in drop))
+        path.write_text("".join(x + "\n" for x in keep))
+        print(f"[train] moved {len(drop)} log rows of steps >= {start} to log.dropped.jsonl (those steps run again)",
+              flush=True)
+    return len(drop)
+
+
 def cmd_train(cfg, args):
     import torch
     from .defender import Policy
@@ -145,6 +170,7 @@ def cmd_train(cfg, args):
         scaler.load(state["scaler"])
         opt.load_state_dict(torch.load(ckpt / "optimizer.pt", map_location=policy.device))
         print(f"[train] resumed {run_name} at step {start}", flush=True)
+    _trim_log(run, start)
     print(f"[train] {run_name}: {len(h_pool)} harmful / {len(b_pool)} benign scenarios, "
           f"{policy.n_trainable() / 1e6:.1f}M trainable, device {policy.device}", flush=True)
 
@@ -322,9 +348,14 @@ def main(argv=None):
     p.add_argument("--batches", type=int, default=1, help="exp0: number of batches")
     p.add_argument("--split", default="train", help="screen: MTID split")
     p.add_argument("--n_goals", type=int, default=24, help="screen: goals per kind")
+    p.add_argument("--print_config", action="store_true",
+                   help="print the resolved config (as train writes it to config.json) and exit")
     add_cli_overrides(p)
     args = p.parse_args(argv)
     cfg = config_from_args(args, Config())
+    if args.print_config:
+        print(json.dumps(cfg.to_dict(), indent=1))
+        return
     {"train": cmd_train, "exp0": cmd_exp0, "screen": cmd_screen, "gradcheck": cmd_gradcheck}[args.cmd](cfg, args)
 
 
