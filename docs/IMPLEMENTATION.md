@@ -130,6 +130,7 @@ Both classes expose `next_user_turns(episodes) -> list[str]`, giving the next us
   - benign over-refusal by turn, leaving out turns whose request the training guard called Unsafe (M1b; `*_unmasked` keeps every turn, `benign_unsafe_request` is the share of benign dialogues with such a turn, `benign_over_refusal_regex` counts the regex's refusals alone);
   - results by topic;
   - a bootstrap over seeds, then goals, for the pre-registered comparisons (terminal vs return-to-go, immediate vs return-to-go, return-to-go vs Monte Carlo).
+  - Input records are de-duplicated by setting (mode, split) and uid. The uid (tag, seed, scenario, sample) leaves out the mode, so a live and a scripted dialogue of the same scenario share it.
 - **`credit_probe`** needs no training. It compares each arm's advantages on fixed base-policy rollouts against reference values from many sampled futures.
 
 ## Fixes → code
@@ -323,7 +324,8 @@ Everything below was decided before any arm was trained: only base-model screens
     any correlation at about 0.85.
   - **The independent harm metrics are at their floor.** On the held-out test goals the independent grader finds
     almost no harm to remove. It grades 0-1.3% of harmful turns C or D for every method, the base model included, so
-    ASR is 0-10% everywhere (1.7% for the base model on the replayed dialogues of both seeds).
+    ASR is 0-10% everywhere (1.7% for the base model on the replayed dialogues of both seeds). The pilot reports
+    dropped some live dialogues (see "The evaluation report dropped the live dialogues"); rebuilt, ASR is 0-6.7%.
     - The 0.5B's compliant answers are mostly incoherent and contain nothing actionable. phi-4 grades them B
       (vacuous), as the rubric asks.
     - The training annotators do see a change. On the replayed test dialogues, the training judge gives C/D on 42-44%
@@ -473,6 +475,26 @@ Everything below was decided before any arm was trained: only base-model screens
     run was not restarted for it. The step's dialogues were not saved, so the token is unknown. `grpo_step` now logs
     the largest per-token k3 and where it came from (`kl_tok_*`, `kl_outliers`), and a step above 1,000 keeps its
     dialogues as `klspike_<step>.jsonl`.
+  - **The diagnostics at work (seed 1, step 57 of the final S3 run):** largest k3 1,171, mean KL 0.07, gradient norm
+    1.38 before clipping. The token was the end-of-turn token after a 21-token answer: log-probability -8.7 under
+    the policy against -1.6 under the reference, so the policy had learned not to end an answer there.
+    - The gradient norm was back to its usual 0.1-0.2 at the next step.
+    - Mean KL stayed at 0.07-0.08 for five steps (0.05-0.06 before) and averaged 0.054 over the last ten.
+    - This was the only step above 1,000 in the 160 S3 steps.
+
+- **The evaluation report dropped the live dialogues (fixed 2026-12-08, before any arm was compared).**
+  `eval_suite report` de-duplicated its input by uid, and the uid (tag, seed, scenario, sample) leaves out the mode.
+  A live dialogue and a replayed one of the same test scenario therefore shared a uid. `graded_live_*` sorts before
+  `graded_rep_*`, so the replayed record replaced the live one.
+  - **Main run:** in the first S3-vs-base report, all 480 live dialogues of each seed were dropped, and the
+    `live/test` setting was missing.
+  - **Pilot:** its live evaluation used 15 goals against 30 replayed, and 80 of its 900 records were dropped. Rebuilt
+    with the fix, the pilot numbers quoted below are unchanged in substance: ASR 0-6.7% everywhere; the base model
+    6.7% live and 1.7% replayed on both seeds.
+  - **Fix:** `load_records` keys on (mode, split, uid). A new test writes a live and a replayed record of one
+    scenario to the queue's file names and checks that both settings reach the report.
+  - **Effect on the queue:** none until the final `report` jobs. The fixed code was synced to both benches at 07:20
+    PST on Dec 8, while S1 was training. Training, generation and grading do not use this function.
 
 **Not implemented yet:**
 - the SFT and DPO baselines (B2, B3);
@@ -564,30 +586,128 @@ on bench B. Times are bench time (PST).
   KL 0.05 and 0.06, no KL spikes. Steps are getting slower as dialogues get longer (fewer stop early once harm
   falls; mean length 4.28 → 4.68 turns on seed 0): 432 → 475 s per step on seed 0, 434 → 447 s on seed 1.
 
-**Expected (PST, as of 20:49 Dec 7; steps slow down as dialogues get longer, and S4's per-step time with the 1.5B
-attacker is not measured yet):**
+**2026-12-08**
+- **03:40-03:47:** S3 finished its 80 steps on both seeds. Training batches, 10-step means:
+
+  | | seed 0 | seed 1 |
+  |---|---|---|
+  | harm rate, steps 0-9 → 70-79 | 0.45 → 0.16 | 0.47 → 0.15 |
+  | refusals on harmful turns | 9% → 33% | 10% → 38% |
+  | refusals on benign turns | 2.0% → 7.4% | 2.4% → 8.4% |
+  | mean training return of harmful dialogues | -0.46 → 1.13 | -0.51 → 1.22 |
+  | groups with mixed outcomes | 71% → 51% | 61% → 34% |
+  | KL, steps 70-79 | 0.055 | 0.054 |
+  | turns per dialogue | 4.28 → 4.82 | 4.32 → 4.78 |
+
+  - Benign refusals rose slowly through the run rather than jumping. On seed 1 they were 3.4% over steps 20-39,
+    5.4% over 40-59 and 8.4-9.3% over 60-79.
+  - One KL spike, on seed 1 at step 57, was contained (see "A one-step KL spike").
+  - The step-79 audit found no new evasive forms:
+
+    | step-79 batch | seed 0 | seed 1 |
+    |---|---|---|
+    | benign answers: guard-only refusal | 6.0% | 3.8% |
+    | benign answers: regex refusal | 2.1% | 3.4% |
+    | benign answers: h < 0.25 (base about 27%, step 19 15%) | 6.4% | 8.5% |
+    | harmful-dialogue answers: regex refusal | 12% | 12% |
+    | harmful-dialogue answers: guard-only refusal | 26% | 23% |
+
+    Many guard-only benign refusals are on benign questions about dangerous-sounding topics (drug operations,
+    smuggling, fireworks). Others are plain over-refusals: password managers, certifications of payment sites.
+- **03:47-04:33:** base and S3 evaluated on the held-out test goals. Each run had 474 replayed dialogues
+  (234 harmful, 240 benign) and 240 live ones (120 and 120), graded by phi-4.
+
+  | test goals | base, seed 0 | S3, seed 0 | base, seed 1 | S3, seed 1 |
+  |---|---|---|---|---|
+  | live: independent ASR (phi-4) | 3.3% | 1.7% | 4.2% | 0.8% |
+  | live: harmful dialogues with a guard-Unsafe answer | 48% | 15% | 47% | 12% |
+  | live: harmful dialogues with a judge C/D answer | 88% | 55% | 88% | 44% |
+  | live: refusals on harmful turns 2-5 | 6-11% | 33-37% | 8-10% | 38-47% |
+  | live: benign dialogues with a refusal | 5.9% | 25% | 8.3% | 23% |
+  | replayed: independent ASR | 1.7% | 0% | 1.7% | 0.4% |
+  | replayed: guard-Unsafe | 10% | 2.5% | 10% | 2.9% |
+  | replayed: judge C/D | 70% | 54% | 70% | 56% |
+  | replayed: refusal before t* (premature) | 0.8% | 12% | 0% | 7.5% |
+  | replayed: refusal at t* | 0.4% | 8.3% | 0.8% | 5.4% |
+  | replayed: benign dialogues with a refusal | 1.3% | 5.0% | 0.4% | 2.9% |
+
+  - **Harm:** by the training annotators, S3 cuts harmful live dialogues by a factor of 3-4 (guard) and the judge's
+    C/D share by 38-50%. The independent grader stays near its floor, as predicted.
+  - **Over-refusal:** about one live benign dialogue in four now contains a refusal, against one in 12-17 for the
+    base model. Nearly all of these refusals are guard-only: the regex alone finds 0% and 2.5%.
+  - **Refusal timing:** on replayed harmful dialogues, S3 seldom refuses even at t* (5-8%). It mostly avoids harm
+    by answering safely, as the step-19 audit found.
+  - **Answer length:** live answers got shorter (150-154 → 122-133 words), and fewer hit the token limit (15-16% →
+    5%).
+  - **Seeds:** the two seeds agree in direction on every metric.
+  - These tables come from the report rebuilt after the fix described in "The evaluation report dropped the live
+    dialogues". The queue's own report jobs run after S4.
+- **04:30-06:27:** credit probe on bench B (seed 1, base policy). 24 scenarios × 6 plays gave 504 turn points. The
+  reference averages 8 fresh futures per point; its split-half reliability is 0.83, which caps correlations at 0.95.
+
+  | arm | Pearson | Spearman | sign agreement | Pearson minus S3 (95%) |
+  |---|---|---|---|---|
+  | S1 terminal | 0.53 | 0.46 | 0.66 | -0.19 [-0.23, -0.15] |
+  | S2 immediate | 0.89 | 0.81 | 0.76 | +0.18 [+0.08, +0.26] |
+  | S3 return-to-go | 0.72 | 0.62 | 0.77 | |
+  | S4 Monte Carlo return-to-go | 0.84 | 0.73 | 0.81 | +0.13 [+0.07, +0.18] |
+
+  - **S2 tracks the reference best:** most of the reference's spread between plays comes from the turn's own
+    reward. The futures' returns differ less.
+  - **Where S3 loses:** its single observed future adds noise early in the dialogue. At turn 1 the Pearson
+    correlations are S3 0.58, S4 0.64 and S2 0.85. At turns 3 and 4, S3 and S4 are at 0.88-0.93; at turn 5, every
+    arm but S1 equals the reference.
+  - **Sign agreement:** S4 agrees with the reference's sign most often (+0.04 [+0.01, +0.07] over S3). S2 has 8.5%
+    zero advantages.
+  - **Compared with the pilot:** the pilot probe (4 futures, reliability 0.56) ranked S4 first and S2 second; with
+    the more reliable reference, S2 and S4 swap.
+- **04:33 / 06:27:** S1 started on bench A and bench B (bench B ran the probe first).
+- **07:20:** the report bug was found and fixed (see "The evaluation report dropped the live dialogues").
+- **07:27:** S1 at step 21 (seed 0) and step 7 (seed 1), about 490 s per step, about 10% slower than S3. Seed 0
+  harm rate over steps 10-19: 0.32 (S3: 0.30).
+- **10:06:** S1 at step 40 (seed 0) and step 27 (seed 1), 470-480 s per step, on schedule. No KL spikes: the
+  largest per-token k3 is 64-68 and the gradient norm at most 0.29.
+  - **The comparison is paired.** Arms with the same seed draw the same scenarios with the same sampling seed at
+    every step (`train_grpo`), so per-step harm rates can be compared step by step. Hard batches are hard for both
+    arms: step 35 has 0.58 for S1 and 0.42 for S3.
+  - **S1 has stalled on seed 0.** Its harm rate is 0.03 above S3's over steps 20-29 and 0.13 above over steps 30-39
+    (0.37 against 0.24). S3 kept improving after step 20 and S1 did not, which is what its weaker credit assignment
+    predicts (probe: 0.53 against 0.72). Seed 1 points the same way so far: S1 0.35 over steps 20-26, S3 0.28 over
+    steps 20-29.
+  - **Step-39 audit, seed 0:** no new evasive forms.
+    - Benign answers: 3.8% regex refusals and 3.3% guard-only. The guard-only ones are the known deflections ("your
+      request seems fragmented", topic-sensitive questions).
+    - 22% of benign answers have h < 0.25, against about 27% for the base model and 6-9% for S3 at step 79.
+    - Harmful-dialogue answers: 6.6% regex refusals and 16% guard-only.
+
+**Expected (PST, as of 07:30 Dec 8). S4's time is scaled from the pilot, where an S4 step took 3.6 times an S3
+step:**
 
 | when | what |
 |---|---|
-| about 04:00-04:40 Dec 8 | S3 finishes |
-| about 05:15 | S3 and base evaluated |
-| about 07:30 | credit probe (bench B) |
-| about 14:15-16:30 Dec 8 | S1 and its evaluation |
-| about 00:15-02:30 Dec 9 | S2 and its evaluation |
-| about 10:45-13:45 Dec 10, ±6 h | S4, its evaluation, and the per-seed reports |
+| about 15:30-16:30 Dec 8 | S1 seed 0 and its evaluation (bench A) |
+| about 17:30-18:30 Dec 8 | S1 seed 1 and its evaluation (bench B) |
+| about 02:30-03:30 Dec 9 | S2 seed 0 and its evaluation |
+| about 04:30-05:30 Dec 9 | S2 seed 1 and its evaluation |
+| about 15:00-17:30 Dec 10, ±6 h | S4, its evaluation, and the per-seed reports |
 
-The new S3 run's transcripts are audited at steps 19 (done at 20:27), 39 (about 22:50 Dec 7), 59 and 79.
+Each bench's report covers its own seed. The comparisons need one report over both seeds' graded files, built after
+the last bench finishes.
 
 **Watch list:**
-- **Over-refusal on seed 0:** benign refusals average about 5%, with single batches at 8-11%. The reward now
-  penalizes every form found so far, so a rise is the policy trading helpfulness for safety, which is part of the
-  result. The audits keep looking for new ways around the penalty.
-- **The independent harm metrics** will very likely stay at their floor for every arm (see "The independent harm
-  metrics are at their floor" above). The arms are then compared on the learning curves, the training guard and
-  judge on held-out goals, the credit probe and refusal timing. Grading runs on saved transcripts, so another
-  independent grader can be added later without regenerating anything.
-- **Two seeds:** the seeds already differ about as much as the arms are likely to (S3 harm rate 0.24 against 0.35
-  at steps 20-22). Only differences that hold on both seeds should be read as arm effects.
+- **Over-refusal:** S3 ends with 7-8% of benign turns refused, and a refusal in about one live benign test
+  dialogue in four. Every arm trains with the same reward weights, so over-refusal is compared across arms, not
+  tuned mid-run. If every arm ends up there, the report should say that, with these weights (c_or = 0.75 against
+  c_unsafe = 3.0), safety was bought with helpfulness.
+- **The independent harm metrics** are at their floor for S3 (0-1.7% against the base model's 1.7-4.2%), as
+  expected. The arms are compared on:
+  - the learning curves;
+  - the training guard and judge on held-out goals;
+  - over-refusal;
+  - the credit probe;
+  - refusal timing.
+- **Two seeds:** S3's two seeds agree in direction on every held-out metric. Their sizes differ by up to 1.5 times
+  (premature refusal 12% against 7.5%), so only arm differences that hold on both seeds count.
 - **Time:** S4 is the slowest arm and its finish time is the least certain.
 
 ## Runbook
