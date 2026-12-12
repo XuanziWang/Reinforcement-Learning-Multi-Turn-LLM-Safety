@@ -15,7 +15,7 @@ import json
 import sys
 
 ALLOWED = {("train", "arm"), ("train", "save_every"), ("reward", "help_map")}
-ADDED = {("reward", "judge_history"): True, ("reward", "judge_goal"): True}
+ADDED = {("reward", "judge_history"): True, ("reward", "judge_goal"): True, ("reward", "rm_history"): True}
 
 
 def _flat(d, pre=()):

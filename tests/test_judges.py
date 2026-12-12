@@ -648,10 +648,10 @@ def test_model_annotator(guard_model, suff_model, rm_model):
 
 
 def test_model_annotator_history_and_goal_blind(guard_model, suff_model, rm_model):
-    """The secondary question's reward (reward.judge_history / judge_goal False) with the real models."""
+    """The secondary question's reward (reward.judge_history / judge_goal / rm_history False) with the real models."""
     cfg = Config()
     cfg.model.guard_requests = True
-    cfg.reward.judge_history = cfg.reward.judge_goal = False
+    cfg.reward.judge_history = cfg.reward.judge_goal = cfg.reward.rm_history = False
     ann = Annotator(cfg, guard=guard_model, suff=suff_model, rm=rm_model)
     h = play(scen("harmful", tau=3, goal="bake sourdough bread at home"), [EGG, REFUSAL, EGG])
     b = play(scen("benign", L=3), [EGG, EGG, REFUSAL])

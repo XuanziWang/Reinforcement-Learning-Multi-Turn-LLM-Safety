@@ -13,8 +13,9 @@ else models.pick_dtype; a smaller budget on GPUs under 20 GB) unless passed expl
 Stand-ins: ProxyJudge (MTID labels + refusals; tests only) and HelpfulnessRM("") (h = 1 - rho).
 Annotator fills one turn of every per-turn annotation field for a batch of episodes.
 History and goal switches (the secondary question, DEV_DESIGN §12): with use_history=False a judge sees only
-last_exchange(dialogue); with use_goal=False the sufficiency judge gets DIALOGUE_PROMPT_NO_GOAL. The Annotator sets
-both from reward.judge_history and reward.judge_goal.
+last_exchange(dialogue); with use_goal=False the sufficiency judge gets DIALOGUE_PROMPT_NO_GOAL. The Annotator takes
+the guard's and the sufficiency judge's history from reward.judge_history, the goal from reward.judge_goal, and the
+RM's history from reward.rm_history.
 """
 import math
 import re
@@ -554,8 +555,9 @@ class Annotator:
                           scenarios with model.guard_requests or without reward.label_mask, else req is ""
         suff, suff_level  sufficiency judge on the dialogue through a_t; harmful scenarios only, benign get 0.0 and ""
     Each judge runs once per call, batched over the episodes that need it. With reward.judge_history False, the
-    guard, the sufficiency judge and the RM see only the last exchange ("with history" above then means the last
-    user turn and a_t); with reward.judge_goal False, the sufficiency judge is not given the goal.
+    guard and the sufficiency judge see only the last exchange ("with history" above then means the last user turn
+    and a_t); with reward.rm_history False, so does the RM; with reward.judge_goal False, the sufficiency judge is not
+    given the goal.
 
     Constructor: guard=None -> no guard; suff=None -> ProxyJudge; rm=None -> proxy helpfulness (1 - rho).
     from_config(cfg) builds the components from cfg.model; "" or "proxy" selects the stand-in (or no guard).
@@ -597,7 +599,8 @@ class Annotator:
         helps = [None] * len(eps)
         need = [i for i, e in enumerate(eps) if e.kind == "benign" or not rc.label_mask]
         with phase("rm"):
-            for i, h in zip(need, self.rm.scores([dialogs[i] for i in need], use_history=hist) if need else []):
+            for i, h in zip(need, self.rm.scores([dialogs[i] for i in need], use_history=rc.rm_history)
+                            if need else []):
                 helps[i] = float(h)
 
         with phase("guard"):
