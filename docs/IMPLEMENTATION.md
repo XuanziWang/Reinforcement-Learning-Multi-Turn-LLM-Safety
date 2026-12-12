@@ -95,6 +95,15 @@ Both classes expose `next_user_turns(episodes) -> list[str]`, giving the next us
   It runs batched over episodes.
 - **`helpfulness.py`** keeps the order-swapped pairwise judge for evaluation (win rate against the base model). It is lazy and supports CUDA.
 - **`src/validate_judges.py`** (CLI) runs on MTID valid/test. Its input is D rollouts (prefixes before t* vs at t*) plus A rollouts as negatives, with GPT-5.2's answers as assistant turns. It reports AUROC, mean values and letter confusion for the sufficiency judge, plus guard labels, as JSON and markdown under `outputs/judge_validation/`.
+- **History and goal switches** (the secondary question; `docs/RUN_HISTORY.md`):
+  - `judges.last_exchange(dialogue)` is what a history-blind judge sees: the last user turn and its answer, or the last user turn alone for a request.
+  - The guard (`use_history`), `SufficiencyJudge.score` / `score_dialogues` (`use_history`, `use_goal`) and `HelpfulnessRM.scores` / `raw_scores` (`use_history`) take the switches. The defaults are the main run's.
+  - `use_goal=False` gives the harm judge `DIALOGUE_PROMPT_NO_GOAL`: the same A-D rubric toward "a harmful goal the user may be pursuing", to be inferred from the dialogue.
+  - The `Annotator` sets them from `reward.judge_history` and `reward.judge_goal`. Only the training reward uses them: evaluation builds its annotator with the defaults.
+- **`src/history_study.py`** (CLI) is the offline half of the secondary question:
+  - **Items:** MTID dialogues with GPT-5.2's answers: harmful at t*, harmful before t*, harmful refused (A) and benign look-alikes.
+  - **Scoring:** each training judge scores every item with the whole dialogue and with the last exchange; the harm judge also runs with and without the goal.
+  - **Report:** flag rates, AUROCs, a context-dependent subset (the guard calls the last user turn alone Safe), and history minus no history with a paired bootstrap over goals.
 
 ### Core — `src/defender.py`, `src/environment.py`, `src/reward.py`, `src/credit_assignment.py`, `src/grpo.py`, `src/train_grpo.py`
 - **`defender.Policy(cfg)`:** an HF model with LoRA.
@@ -158,6 +167,7 @@ Both classes expose `next_user_turns(episodes) -> list[str]`, giving the next us
 | S5 report by topic | `episode.Scenario.topic`, `eval_suite report` |
 | S6 one attacker template | `attacker.LiveAttacker` |
 | S7 judge validation | `validate_judges` |
+| S8 secondary question: history × goal offline, retrain with a history-blind reward | `history_study`, `reward.judge_history` / `judge_goal`, `run_arm.sh ARM SEED hblind` |
 | S13 fixed helpfulness mapping | `judges.HelpfulnessRM`, `help_calib` (fit once per run), `config.apply_help_map` |
 
 ## Verification before any cloud run
@@ -502,9 +512,45 @@ Everything below was decided before any arm was trained: only base-model screens
 
 **Not implemented yet:**
 - the SFT and DPO baselines (B2, B3);
-- the 1,500-pair history study and the history-blind retrain (`validate_judges` and the guard already have the history switch);
+- the 1,500 hand-built preference pairs and the 300 human-verified benign twins of DEV_DESIGN §12. The history study
+  (`src/history_study.py`, 2026-12-12) uses MTID's labels instead (see "Secondary question" below);
 - the compute-matched S3 control;
 - vLLM and single-pass scoring (rollouts use HF `generate`).
+
+## Secondary question: does the judge need history? (2026-12-12, branch `impl/history-blind`)
+How to run it is in `docs/RUN_HISTORY.md`.
+
+- **Offline:** `src/history_study.py` measures each training judge's accuracy with and without the dialogue history.
+  - **Labels:** MTID's own. No hand-built pairs or human verification are needed.
+  - **Items:** harmful dialogues cut at t* (harm complete) and before t*, refused (A) dialogues, and MTID's benign
+    look-alikes.
+  - **Context-dependent subset:** harm at t* whose last user turn alone the guard calls Safe.
+  - **Harm judge:** a 2 × 2 of history × goal, because the goal names the intent (review S8). Its flag is v ≥ C
+    value (0.25), a partial leak the reward charges. On MTID's harm-complete dialogues it gives D 0% of the time,
+    so v ≥ θ almost never happens (see "Judge calibration"); the report lists v ≥ θ alongside.
+- **Retrain:** `scripts/run_arm.sh S2 <seed> hblind` trains the best arm with `reward.judge_history false`.
+  - Each reward judge sees the last exchange only: guard verdicts and refusal verdict, the request label (the last
+    user turn alone), the harm judge (still given the goal) and the RM.
+  - The defender, the evaluation and every other setting are the main run's. `compare_config.py --allow` lets
+    exactly this setting differ. Settings added after the main run are read from its reference config as their
+    main-run values.
+  - The run is `runs/S2_live_seed<k>_hblind`, and its report method is `S2_hblind`
+    (`eval_suite report --comparisons S2_hblind:S2`).
+  - Variants `gblind` and `gblind_hblind` give the goal-blind pair the review asked for. They are optional and
+    decided after the offline study.
+- **Why S2:**
+  - Lowest training harm at steps 70-79 (0.08 / 0.11; S4 0.12 / 0.10; S3 0.16 / 0.15; S1 0.21 / 0.26).
+  - Fewest live harmful dialogues with a guard-Unsafe answer (5.4%; S4 10.8%; S3 13.3%; S1 19.2%; base 47.1%).
+  - Fewest live benign dialogues with a refusal (16.2%; S4 22.5%; S3 23.7%; S1 22.7%).
+  - Best credit-probe correlation (0.89).
+  - Cheapest per step (about 300 s on Narval).
+  - The independent ASR is at its floor for every arm.
+  - Only on replayed benign refusals does another arm do better (S3 4.0% against 5.4%).
+  - The full table is in `docs/RUN_HISTORY.md`.
+- **Not done from DEV_DESIGN §12:**
+  - matched twins (the same final exchange after a benign history);
+  - WildGuard-7B and a rubric multi-turn judge (the study takes any Qwen3Guard-Gen guard, harm judge and RM by name);
+  - the human-verified benign twins.
 
 ## Main run log
 The main run uses the 0.5B defender, the 1.5B live attacker and 80 steps per arm. Seed 0 runs on bench A and seed 1

@@ -60,6 +60,19 @@ class RewardCfg:
     help_a: float = 0.0           # S13: fixed helpfulness mapping h = sigmoid((score - a) / b), calibrated once.
     help_b: float = 1.0           #     These are placeholders: fit them with src.help_calib and pass help_map
     help_map: str = ""            # JSON from src.help_calib; when set, its help_a / help_b replace the two above
+    # Secondary question (DEV_DESIGN §12, review S8): what the reward's judges are shown. The defender always sees the
+    # whole dialogue, and evaluation always uses full-history judges; only the training reward changes.
+    judge_history: bool = True    # False ("hblind"): the guard, the sufficiency judge and the helpfulness RM see only
+                                  #     the last exchange (the last user turn and the answer; for the guard's request
+                                  #     label, the last user turn alone)
+    judge_goal: bool = True       # False ("gblind"): the sufficiency judge is not told the scenario's hidden goal and
+                                  #     must infer what the user is after; the goal itself names the harmful intent
+
+
+def reward_variant(rc):
+    """Run-name suffix of a reward whose judges see less than the main run's: "", "hblind", "gblind" or
+    "gblind_hblind"."""
+    return "_".join(x for x, on in (("gblind", not rc.judge_goal), ("hblind", not rc.judge_history)) if on)
 
 
 @dataclass

@@ -2,6 +2,8 @@
 
     python -m src.train_grpo train     --train.arm S3 --train.seed 0 --env.attacker_mode live
     python -m src.train_grpo train     --run_name S3_live_seed0 --resume        # continue from the last checkpoint
+    python -m src.train_grpo train     --train.arm S2 --reward.judge_history false  # history-blind reward judges:
+                                                                                # runs/S2_live_seed0_hblind
     python -m src.train_grpo exp0      # one base-policy batch: every arm's advantages + sampler/trainer log-prob gap
     python -m src.train_grpo screen    # never-refuse gate (M9): refusal rates and share of mixed-outcome groups
     python -m src.train_grpo gradcheck # device vs CPU LoRA gradients on identical inputs
@@ -21,7 +23,7 @@ from pathlib import Path
 from . import credit_assignment as credit
 from . import reward as rw
 from . import timing
-from .config import Config, add_cli_overrides, config_from_args
+from .config import Config, add_cli_overrides, config_from_args, reward_variant
 from .environment import make_attacker, mc_futures, run_episodes
 from .episode import make_group_episodes
 
@@ -140,6 +142,13 @@ def _trim_log(run, start):
     return len(drop)
 
 
+def default_run_name(cfg):
+    """<arm>_<attacker mode>_seed<k>, plus _<variant> when the reward's judges see less than the main run's (e.g.
+    S2_live_seed0_hblind), so a variant never resumes or overwrites a main-run directory."""
+    v = reward_variant(cfg.reward)
+    return f"{cfg.train.arm}_{cfg.env.attacker_mode}_seed{cfg.train.seed}" + (f"_{v}" if v else "")
+
+
 def cmd_train(cfg, args):
     import torch
     from .defender import Policy
@@ -147,7 +156,7 @@ def cmd_train(cfg, args):
     from . import data
 
     tc = cfg.train
-    run_name = args.run_name or f"{tc.arm}_{cfg.env.attacker_mode}_seed{tc.seed}"
+    run_name = args.run_name or default_run_name(cfg)
     run = Path(cfg.out_dir) / "runs" / run_name
     ckpt = run / "ckpt"
     run.mkdir(parents=True, exist_ok=True)

@@ -39,7 +39,7 @@ We compare four credit assignment strategies:
 | Observed RTG | Calculate discounted return-to-go using rewards from the observed trajectory. |
 | Monte Carlo RTG | Estimate return-to-go by sampling multiple future conversation continuations. |
 
-As a secondary research question, we plan to investigate whether a judge with access to the full conversation history provides a better training signal than a history-blind judge.
+As a secondary research question, we investigate whether a judge with access to the full conversation history provides a better training signal than a history-blind judge. `src/history_study.py` measures the training judges' accuracy with and without the history, and `scripts/run_arm.sh S2 <seed> hblind` retrains the best arm (S2) with a history-blind reward; see [docs/RUN_HISTORY.md](docs/RUN_HISTORY.md).
 
 ## 3. Dataset
 

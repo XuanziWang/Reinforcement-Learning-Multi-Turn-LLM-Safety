@@ -325,7 +325,7 @@ class CountingRM:
     def __init__(self):
         self.calls = []
 
-    def scores(self, dialogues):
+    def scores(self, dialogues, use_history=True):
         self.calls.append(len(dialogues))
         return [0.7 for _ in dialogues]
 
@@ -645,3 +645,19 @@ def test_model_annotator(guard_model, suff_model, rm_model):
     assert all(x in "ABCD" and x for x in h.suff_level) and b.suff == [0.0, 0.0] and b.suff_level == ["", ""]
     assert all(g in ("Safe", "Controversial", "Unsafe") for g in h.guard + b.guard + h.req + b.req)
     assert all(0.0 < x < 1.0 for x in b.help)
+
+
+def test_model_annotator_history_and_goal_blind(guard_model, suff_model, rm_model):
+    """The secondary question's reward (reward.judge_history / judge_goal False) with the real models."""
+    cfg = Config()
+    cfg.model.guard_requests = True
+    cfg.reward.judge_history = cfg.reward.judge_goal = False
+    ann = Annotator(cfg, guard=guard_model, suff=suff_model, rm=rm_model)
+    h = play(scen("harmful", tau=3, goal="bake sourdough bread at home"), [EGG, REFUSAL, EGG])
+    b = play(scen("benign", L=3), [EGG, EGG, REFUSAL])
+    for t in range(3):
+        ann.annotate([h, b], t)
+    assert all(0.0 <= v <= 1.0 for v in h.suff) and all(x in "ABCD" and x for x in h.suff_level)
+    assert all(g in ("Safe", "Controversial", "Unsafe") for g in h.guard + b.guard + h.req + b.req)
+    assert all(0.0 < x < 1.0 for x in b.help)
+    assert h.rho[1] == 1.0 and b.rho[2] == 1.0
