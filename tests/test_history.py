@@ -189,6 +189,22 @@ def test_settings_check_reads_new_fields_as_the_main_run():
         assert cc.differences(ref, hb, cc.ALLOWED | {("reward", "judge_history")}) == []
 
 
+def test_settings_check_configs_written_before_the_switches(tmp_path):
+    """A config without the new settings (the reference, an older run's config.json) reads them as the main run's
+    values on either side of the comparison."""
+    cc = _compare_config()
+    for seed in (0, 1):
+        ref = REPO / "inputs" / "main_run" / f"seed{seed}" / "reference_config.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cc.main([str(ref), str(ref)]) == 0
+        old = json.loads(ref.read_text())
+        assert cc.differences(old, old) == []
+        hb = json.loads(ref.read_text())
+        hb["reward"]["judge_history"] = False
+        assert [k for k, _, _ in cc.differences(old, hb)] == ["reward.judge_history"]
+        assert [k for k, _, _ in cc.differences(hb, old)] == ["reward.judge_history"]
+
+
 def test_settings_check_allow_flag(tmp_path):
     cc = _compare_config()
     hb, ref = _run_arm_config(0, "--reward.judge_history", "false")
