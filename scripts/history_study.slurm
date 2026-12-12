@@ -6,7 +6,8 @@
 #   sbatch --account=<allocation> scripts/history_study.slurm --guards Qwen/Qwen3Guard-Gen-4B Qwen/Qwen3Guard-Gen-0.6B
 # Extra arguments go to every `python -m src.history_study` call. The models must already be in HF_HOME
 # (scripts/download_models.sh on a login node): jobs run offline. Module, venv and cache defaults follow
-# run_arm.slurm; adjust them to your cluster. Expected under an hour per split on an A100; the limit leaves room.
+# run_arm.slurm; adjust them to your cluster. Measured: about 10 minutes per split on a Narval A100. On Narval add
+# --gpus-per-node=a100:1 --mem=64G (the script requests no memory).
 #SBATCH --job-name=rls-history
 #SBATCH --nodes=1
 #SBATCH --gpus-per-node=1

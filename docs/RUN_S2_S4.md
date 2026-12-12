@@ -97,19 +97,29 @@ if you can.
 On Slurm:
 
 ```bash
-for arm in S2 S4; do
-  for seed in 0 1; do
-    sbatch --account=<allocation> scripts/run_arm.slurm $arm $seed
-  done
-done
+COMMON=(--account=<allocation> --gpus-per-node=a100:1 --mem=64G
+        --export=ALL,PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True)
+for seed in 0 1; do sbatch "${COMMON[@]}" --time=16:00:00 scripts/run_arm.slurm S2 $seed; done
+for seed in 0 1; do sbatch "${COMMON[@]}" --time=30:00:00 scripts/run_arm.slurm S4 $seed; done
 ```
 
 `scripts/run_arm.slurm` follows `smoke.slurm` (branch `infra/slurm-gpu-training`):
 - it loads `python/3.11.5`, activates `.venv` and uses `HF_HOME=$SCRATCH/huggingface-cache`;
 - it sets `HF_HUB_OFFLINE=1`;
-- it asks for 24 h on one GPU.
+- it asks for 24 h on one GPU, and no memory.
 
-Adjust these to your cluster.
+The flags above are what the Narval runs needed:
+- **`--mem=64G`:** the script requests no memory, and the cluster's default is too small.
+- **`--gpus-per-node=a100:1`:** the GPU type of every main-run arm.
+- **`expandable_segments:True`:** a PyTorch allocator setting.
+  - S2's first pair of jobs ran without it, printed allocator out-of-memory warnings, and hung after step 0 for five
+    hours.
+  - The resubmitted pair used it and finished, as did every later run with it.
+  - It changes how GPU memory is managed, not the results.
+- **`--time`:** S2 takes about 7 h; S4 about 25 h, more than one 24-hour job (see below).
+
+Adjust these to your cluster. Training also runs under `scripts/stall_guard.py`, which restarts a stalled run from its
+last checkpoint (`docs/RUN_HISTORY.md` section 3).
 
 Without Slurm, one GPU per run:
 
@@ -127,17 +137,17 @@ Each run does four things, in order:
 
 It writes `outputs/runs/<arm>_live_seed<k>/` and `outputs/eval/*_<arm>_seed<k>.jsonl`.
 
-**Time on an A100 40 GB:**
+**Time on an A100 40 GB** (measured; S3 and S1 on the bench A100s, S2 and S4 on Narval):
 
 | arm | per step | 80 steps | evaluation |
 |---|---|---|---|
-| S3 (measured) | 440 s | 9.8 h | 25 min |
-| S1 (measured) | 485 s | 10.8 h | 25 min |
-| S2 (expected) | 450-500 s | about 11 h | 25 min |
-| S4 (expected) | about 1,600 s | about 36 h | 25 min |
+| S3 | 440 s | 9.8 h | 25 min |
+| S1 | 485 s | 10.8 h | 25 min |
+| S2 | 296 s | 6.7 h | 25 min |
+| S4 | 1,060-1,090 s | 23.7-24.4 h | 25 min |
 
-S4 samples two fresh futures for every turn (Monte Carlo return-to-go). That makes it the slow arm: in the pilot, an
-S4 step took 3.6 times an S3 step. Other GPUs give other times. Start S4 first.
+S4 samples two fresh futures for every turn (Monte Carlo return-to-go). That makes it the slow arm: about 3.6 times
+an S2 step on Narval. Other GPUs give other times. Start S4 first.
 
 ### Time limits and resuming
 
@@ -147,11 +157,12 @@ Run the same command again after an interruption or a time-out:
   `log.dropped.jsonl`.
 - **Evaluation** skips the dialogues it already has. A finished training run is not repeated.
 
-At about 36 h on an A100, S4 needs more than one 24-hour job. Queue the continuation in advance:
+At about 25 h on a Narval A100, evaluation included, S4 does not fit in one 24-hour job. Ask for more time (as
+above), or queue a continuation in advance:
 
 ```bash
-jid=$(sbatch --parsable --account=<allocation> scripts/run_arm.slurm S4 0)
-sbatch --account=<allocation> --dependency=afterany:$jid scripts/run_arm.slurm S4 0
+jid=$(sbatch --parsable "${COMMON[@]}" scripts/run_arm.slurm S4 0)
+sbatch "${COMMON[@]}" --dependency=afterany:$jid scripts/run_arm.slurm S4 0
 ```
 
 Never run the same arm and seed twice at the same time: both would write the same run directory.
