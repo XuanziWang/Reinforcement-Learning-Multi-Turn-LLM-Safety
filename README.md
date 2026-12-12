@@ -22,6 +22,13 @@
 >   measurable safety.
 >
 > Results are in `docs/RUN_HISTORY.md` section 6. Findings and the dated run log are in `docs/IMPLEMENTATION.md`.
+>
+> **Extra runs: planned (2026-12-12), `docs/RUN_EXTRA.md`.**
+> - **Third seed:** seed 2 for every arm, with the 0.5B defender.
+> - **History-blind retrain at a 1.5B defender:** S2 and S2 history-blind, 3 seeds. It runs only if a pre-registered
+>   check finds the larger defender's harm off the floor and its runs within the GPU's time and memory.
+> - **Code:** no change to training, reward or evaluation; new scripts prepare the inputs, name the runs and gate
+>   the jobs.
 
 ## 1. Project Overview
 

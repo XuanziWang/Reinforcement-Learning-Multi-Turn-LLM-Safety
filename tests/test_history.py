@@ -230,8 +230,9 @@ def test_run_arm_variants():
     text = (REPO / "scripts" / "run_arm.sh").read_text()
     for v, flags in (("hblind", "--reward.judge_history false"), ("gblind", "--reward.judge_goal false")):
         assert f"{v})" in text and flags in text and f"--allow reward.{flags.split('.')[1].split()[0]}" in text
-    assert 'TAG="${ARM}${VARIANT:+_$VARIANT}_seed$SEED"' in text
-    assert 'RUN="outputs/runs/${ARM}_live_seed$SEED${VARIANT:+_$VARIANT}"' in text
+    assert 'TAG="${ARM}${VARIANT:+_$VARIANT}${DSUF}_seed$SEED"' in text
+    assert 'RUN="outputs/runs/${SMOKE:+smoke_}${ARM}_live_seed$SEED${VARIANT:+_$VARIANT}${DSUF}"' in text
+    assert 'TRAIN=(--run_name "${RUN##*/}"' in text            # names checked end to end in tests/test_extra.py
 
 
 def test_report_pairs_the_variant_with_its_arm():
