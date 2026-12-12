@@ -7,8 +7,8 @@ Usage:  python scripts/compare_config.py REFERENCE CANDIDATE [--allow SECTION.FI
 Prints every setting that differs and exits 1 if any does, else 0. Allowed to differ: the arm (train.arm), the
 checkpoint interval (train.save_every) and the path of the helpfulness map (reward.help_map); the map's values,
 reward.help_a and reward.help_b, are compared.
-Settings added after the main run (ADDED) are read from a reference that lacks them as the value that reproduces the
-main run's behaviour.
+Settings added after the main run (ADDED) are read from a config that lacks them (the reference, or a config.json
+written before they existed) as the value that reproduces the main run's behaviour.
 """
 import argparse
 import json
@@ -28,7 +28,7 @@ def _flat(d, pre=()):
 
 def differences(ref, new, allowed=ALLOWED):
     """[(dotted key, reference value, new value)] for every setting that differs and is not allowed to."""
-    a, b = {**ADDED, **dict(_flat(ref))}, dict(_flat(new))
+    a, b = {**ADDED, **dict(_flat(ref))}, {**ADDED, **dict(_flat(new))}
     return [(".".join(k), a.get(k, "<missing>"), b.get(k, "<missing>"))
             for k in sorted(set(a) | set(b)) if k not in allowed and a.get(k, "<missing>") != b.get(k, "<missing>")]
 
