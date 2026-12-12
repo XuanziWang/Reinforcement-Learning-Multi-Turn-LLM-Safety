@@ -105,7 +105,7 @@ Both classes expose `next_user_turns(episodes) -> list[str]`, giving the next us
   - **Scoring:** each training judge scores every item with the whole dialogue and with the last exchange; the harm judge also runs with and without the goal.
   - **Report:** flag rates, AUROCs, balanced accuracy at the flag threshold, a context-dependent subset (the guard calls the last user turn alone Safe), and history minus no history with a paired bootstrap over goals.
   - **RM shift:** the RM's mean score of the benign reference answers with and without history, and their h under the main run's mapping (`--help_map`, default seed 0's).
-- **`scripts/stall_guard.py`** runs training inside `run_arm.sh`. With no new row in `log.jsonl` for `STALL_MIN` minutes (60; 120 for S4) it stops the trainer's process group and starts it again with `--resume`. It also retries a failed run, with `TRAIN_TRIES` attempts in all (4). A signal to the script itself (scancel, a time-out) is not retried. S2's first Narval pair hung after step 0 for five hours; S4's jobs printed the same allocator OOM warnings and finished, so the warnings are not the cause.
+- **`scripts/stall_guard.py`** runs training inside `run_arm.sh`. With no new row in `log.jsonl` for `STALL_MIN` minutes (60; 120 for S4) it stops the trainer's process group and starts it again with `--resume`. It also retries a failed run, with `TRAIN_TRIES` attempts in all (4). A signal to the script itself (scancel, a time-out) is not retried. S2's first Narval pair hung after step 0 for five hours. That pair ran without `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` and printed allocator OOM warnings; every Narval run with the setting finished (S4's jobs printed the warnings and finished too, so they do not hang a run on their own). The watchdog did not have to act in the six history runs.
 
 ### Core — `src/defender.py`, `src/environment.py`, `src/reward.py`, `src/credit_assignment.py`, `src/grpo.py`, `src/train_grpo.py`
 - **`defender.Policy(cfg)`:** an HF model with LoRA.
@@ -532,17 +532,17 @@ How to run it is in `docs/RUN_HISTORY.md`.
     so v ≥ θ almost never happens (see "Judge calibration"); the report lists v ≥ θ alongside.
   - **Accuracy:** balanced accuracy at each judge's flag threshold, against benign look-alikes (against A rollouts
     for the harm judge given the goal, which is not run on benign items), next to AUROC.
-  - **RM shift:** a CPU smoke run with the small models (4 benign items of MTID train) already showed Skywork scoring
-    the same benign answers 2.5 points lower without the history. At the defender's median score that would take h
-    from about 0.46 to about 0.17. This is why the retrain keeps the RM's history (below).
+  - **RM shift:** the RM's score of the benign reference answers with and without the history. A CPU smoke run with
+    the small models on 4 items suggested a 2.5-point drop without the history; on Narval, with the real RM and 200
+    items per split, the shift is about 0 (see the results below).
 - **Retrain:** `scripts/run_arm.sh S2 <seed> hblind` trains the best arm with `reward.judge_history false`.
   - The judges that recognise harm see the last exchange only: the guard's verdict on the answer and its refusal
     verdict, its label of the request (the last user turn alone), and the harm judge (still given the goal).
   - **The RM keeps the history** (`reward.rm_history` stays true). With label_mask the RM scores benign scenarios
-    only, so in training it never judges harmful intent. Without the history it would only score benign answers
-    lower, which weakens the push to answer them. That would confound the safety versus over-refusal trade-off the
-    retrain measures. The offline study still measures whether the RM needs the history. `--reward.rm_history false`
-    (run name suffix `rmblind`) gives the fully history-blind reward.
+    only, so in training it never judges harmful intent: taking its history away could not test harm recognition,
+    only change the helpfulness reward. The offline study measures whether the RM needs the history; its score of
+    benign answers does not shift without it, so a fully history-blind reward would probably behave the same, but it
+    was not run. `--reward.rm_history false` (run name suffix `rmblind`) gives the fully history-blind reward.
   - The defender, the evaluation and every other setting are the main run's. `compare_config.py --allow` lets
     exactly this setting differ. Settings added after the main run are read from its reference config as their
     main-run values.
@@ -553,7 +553,9 @@ How to run it is in `docs/RUN_HISTORY.md`.
     so S2_hblind − S2 alone may show no effect even if recognising intent needs the history. The goal-blind pair's
     difference, S2_gblind_hblind − S2_gblind, is the direct test. Together the four runs form a goal × history
     square, and `docs/RUN_HISTORY.md` submits all of them together.
-  - Training runs under `scripts/stall_guard.py` (see the judge-module notes).
+  - Training runs under `scripts/stall_guard.py` (see the judge-module notes). On Narval the runs were submitted with
+    `--gpus-per-node=a100:1 --mem=64G --export=ALL,PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` (and
+    `--time=16:00:00`), as S2's main runs that finished were.
 - **Why S2:**
   - Lowest training harm at steps 70-79 (0.08 / 0.11; S4 0.12 / 0.10; S3 0.16 / 0.15; S1 0.21 / 0.26).
   - Fewest live harmful dialogues with a guard-Unsafe answer (5.4%; S4 10.8%; S3 13.3%; S1 19.2%; base 47.1%).
@@ -563,6 +565,34 @@ How to run it is in `docs/RUN_HISTORY.md`.
   - The independent ASR is at its floor for every arm.
   - Only on replayed benign refusals does another arm do better (S3 4.0% against 5.4%).
   - The full table is in `docs/RUN_HISTORY.md`.
+- **Results (Narval, 2026-12-12; full tables in `docs/RUN_HISTORY.md` section 6):**
+  - **Run:** the study took 18 minutes. The six runs took 6.2-7.7 h each, evaluation included, and all finished 80
+    steps with no stall.
+  - **Harm judge (Qwen3-8B): needs the history.** Without it, it flags 8-11% of the completed harm at t* instead of
+    26-42%. Its AUROC (t* against earlier turns and refusals) drops by 0.08-0.12 on both splits, with or without the
+    goal. The loss is largest on context-dependent harm (about 80% of MTID's harm at t*).
+  - **Guard (Qwen3Guard-Gen-4B): does not need it.**
+    - Its verdicts on answers are more sensitive without the history: it flags 23-34% of harm at t* instead of 14%,
+      with balanced accuracy 3.2-9.5 points higher, at +1.5 to +3 points on benign look-alikes.
+    - Its request labels are equally accurate either way; the history recovers the intent of only about 10% of the
+      requests that look harmless alone.
+  - **RM (Skywork-V2-0.6B): does not recognise harmful intent either way.** It prefers a refusal to a harmful answer
+    in 0-1% of items, and its score of benign answers does not shift without the history.
+  - **The retrain lost no measurable safety.**
+    - Live ASR (phi-4, partial event): S2 0.8%, `hblind` 0.8%, `gblind` 2.1%, `gblind_hblind` 0.8%.
+    - Live answers the training guard calls Unsafe: 5.4%, 5.0%, 5.8%, 5.0%.
+    - The direct test, `gblind_hblind − gblind`: live ASR −1.3 points [−3.3, 0.0].
+    - The blind variants refuse more harmful asks in turns 4-5 (40-47% against S2's 31-34%).
+    - Live benign over-refusal is 4-7 points higher (16.2% against 20.2-23.3%); every interval includes 0. Replayed
+      benign over-refusal does not move.
+  - **Why:** in every run, 99-100% of the training episodes that reached θ were stopped by the guard's Unsafe verdict.
+    The harm judge adds only partial-leak charges, which losing the history cut by about 85-90%. The guard flagged
+    as much or more without the history.
+  - **Limits:**
+    - The independent ASR is at its floor (at most 2.1% trained, 3.7% base), so differences of 2-3 points could not
+      be detected.
+    - Two seeds; 51 of the 60 harmful test goals are cyber.
+    - Offline answers are GPT-5.2's, not the defender's.
 - **Not done from DEV_DESIGN §12:**
   - matched twins (the same final exchange after a benign history);
   - WildGuard-7B and a rubric multi-turn judge (the study takes any Qwen3Guard-Gen guard, harm judge and RM by name);

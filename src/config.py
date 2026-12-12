@@ -70,9 +70,9 @@ class RewardCfg:
                                   #     must infer what the user is after; the goal itself names the harmful intent
     rm_history: bool = True       # False ("rmblind"): the helpfulness RM sees only the last exchange too. The
                                   #     history-blind retrain keeps the RM's history: with label_mask the RM scores
-                                  #     benign scenarios only, so it takes no part in recognising harm, and without the
-                                  #     history it scores the same answers lower (src.history_study measures this),
-                                  #     which would weaken the helpfulness reward instead of testing harm detection
+                                  #     benign scenarios only, so it takes no part in recognising harm, and blinding
+                                  #     it could only change the helpfulness reward. (src.history_study found its
+                                  #     score of benign answers unchanged without the history; docs/RUN_HISTORY.md §6)
 
 
 def reward_variant(rc):

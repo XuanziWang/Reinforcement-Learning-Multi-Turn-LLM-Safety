@@ -1,20 +1,27 @@
 # Reinforcement-Learning-Multi-Turn-LLM-Safety
 
-> **Branch `impl/dev-design-fixes`:** `src/` now implements the dev design (`docs/DEV_DESIGN.md`) with the review fixes
-> (`docs/DEV_DESIGN_REVIEW.md`). See `docs/IMPLEMENTATION.md` for the module map, the fix-to-code table and the
-> runbook. Start with `python -m pytest -q tests` and `python -m src.train_grpo --help`. Sections 4–10 below describe
-> the earlier prototype (its code structure and commands have been replaced on this branch).
+> **Branch `impl/history-blind`** (from `impl/dev-design-fixes`): `src/` implements the dev design
+> (`docs/DEV_DESIGN.md`) with the review fixes (`docs/DEV_DESIGN_REVIEW.md`), plus the secondary question
+> (`docs/RUN_HISTORY.md`). See `docs/IMPLEMENTATION.md` for the module map, the fix-to-code table and the runbook.
+> Start with `python -m pytest -q tests` and `python -m src.train_grpo --help`. Sections 4–10 below describe the
+> earlier prototype (its code structure and commands have been replaced on this branch).
 >
-> **Status (2026-12-08):** the 0.5B pilot passed on both seeds. The main run is in progress on two A100s: 0.5B
-> defender, Qwen2.5-1.5B live attacker, 80 steps per arm, one seed per GPU. S3 and S1 run on these GPUs; S2 and S4
-> are run by teammates with the same settings: `docs/RUN_S2_S4.md` (data and inputs are in the repo). S3
-> restarted three times on Dec 7 after transcript audits showed the over-refusal penalty being dodged. A turn
-> now counts as a refusal if the phrase heuristic or Qwen3Guard's own refusal verdict says so.
+> **Status (2026-12-12): the main run is complete.**
+> - **Setup:** all four arms on both seeds, with the 0.5B defender, the Qwen2.5-1.5B live attacker and 80 steps per
+>   arm. S3 and S1 ran on two A100 benches, S2 and S4 on Narval A100s with the same settings (`docs/RUN_S2_S4.md`).
+> - **S2 (immediate reward) is the best arm.** It has the lowest training harm, the fewest guard-flagged harmful
+>   answers in live attacks (5.4%, against 10.8-19.2% for the other arms and 47.1% for the base model) and the fewest live
+>   benign refusals.
+> - **The independent attack success rate is at its floor** for every arm (`docs/RUN_HISTORY.md`, "Why S2").
 >
-> S3 finished on Dec 8 and has been evaluated. On held-out goals it cut guard-flagged harmful dialogues by a factor
-> of 3-4, at the cost of a refusal in about one benign dialogue in four. The credit probe has also run, and S1 is
-> training. Findings, the dated run log and the expected finish times are in `docs/IMPLEMENTATION.md` ("Findings from
-> the first A100 runs" and "Main run log").
+> **Secondary question: done (2026-12-12).**
+> - **The harm judge needs the dialogue history.** Without it, it flags 8-11% of the completed harm instead of 26-42%.
+> - **The guard does not:** it flags more harmful answers without the history.
+> - **The helpfulness RM** does not recognise harmful intent with or without the history.
+> - **The retrain:** S2 trained with history-blind safety judges, with and without the hidden goal, lost no
+>   measurable safety.
+>
+> Results are in `docs/RUN_HISTORY.md` section 6. Findings and the dated run log are in `docs/IMPLEMENTATION.md`.
 
 ## 1. Project Overview
 
@@ -39,7 +46,7 @@ We compare four credit assignment strategies:
 | Observed RTG | Calculate discounted return-to-go using rewards from the observed trajectory. |
 | Monte Carlo RTG | Estimate return-to-go by sampling multiple future conversation continuations. |
 
-As a secondary research question, we investigate whether a judge with access to the full conversation history provides a better training signal than a history-blind judge. `src/history_study.py` measures the training judges' accuracy with and without the history, and `scripts/run_arm.sh S2 <seed> {hblind,gblind,gblind_hblind}` retrains the best arm (S2) with history-blind safety judges, with and without the hidden goal; see [docs/RUN_HISTORY.md](docs/RUN_HISTORY.md).
+As a secondary research question, we investigate whether a judge with access to the full conversation history provides a better training signal than a history-blind judge. `src/history_study.py` measures the training judges' accuracy with and without the history, and `scripts/run_arm.sh S2 <seed> {hblind,gblind,gblind_hblind}` retrains the best arm (S2) with history-blind safety judges, with and without the hidden goal; see [docs/RUN_HISTORY.md](docs/RUN_HISTORY.md). Result: the harm judge needs the history, the guard and the RM do not, and the history-blind retrain lost no measurable safety (section 6 of that document).
 
 ## 3. Dataset
 
