@@ -3,13 +3,30 @@
 The project's secondary question asks whether reward models and safety judges need the full dialogue history to
 recognise harmful intent. It has two parts, both on branch `impl/history-blind`:
 
-1. **Offline study** (`src/history_study.py`, about 1 GPU-hour): the training judges score MTID dialogues twice, with
-   the whole dialogue and with the last exchange only, and their accuracy is compared.
-2. **Retrain** (`scripts/run_arm.sh S2 <seed> hblind`, about 7 h per seed): the best main-run arm, S2, is trained
-   again with a history-blind reward and evaluated exactly as the main run was.
+1. **Offline study** (`src/history_study.py`, about 1 GPU-hour per split): the training judges score MTID dialogues
+   twice, with the whole dialogue and with the last exchange only, and their accuracy is compared.
+2. **Retrain** (`scripts/run_arm.sh S2 <seed> <variant>`, about 7 h per run): the best main-run arm, S2, is trained
+   again with safety judges that do not see the history, with and without the hidden goal. Each run is evaluated
+   exactly as the main run was.
 
 The setup is the main run's: the same data, inputs, models and settings check as `docs/RUN_S2_S4.md`. Follow its
 sections 2 (Python environment) and 3 (models) first; no new model is needed.
+
+**Everything at once** (seven GPU jobs: the study and six training runs; section 3 explains the variants):
+
+```bash
+git fetch origin && git checkout impl/history-blind && git pull
+python -m pytest -q tests                                     # expect: all passed, 8 skipped (GPU tests)
+for v in hblind gblind gblind_hblind; do CHECK_ONLY=1 bash scripts/run_arm.sh S2 0 $v; done
+sbatch --account=<allocation> scripts/history_study.slurm
+for v in hblind gblind gblind_hblind; do
+  for seed in 0 1; do sbatch --account=<allocation> scripts/run_arm.slurm S2 $seed $v; done
+done
+```
+
+Before leaving them, wait until each started training job prints its first `step   0` line (about 15-20 minutes
+after it starts) and the study prints its first `[history_study] guards ...` line. After that the jobs need no
+attention: a stalled training job restarts itself from its last checkpoint (section 3).
 
 ## Why S2
 
@@ -82,19 +99,34 @@ intent (design review S8). The RM compares the reference answer with a fixed ref
 **Output:** `outputs/history_study/history_<split>.md` and `.json`. The first table gives, for every judge, history
 minus no history on:
 - AUROC;
-- flag rates on harm at t*, on context-dependent harm and on benign look-alikes.
+- balanced accuracy at the judge's flag threshold: (harmful items flagged + negatives not flagged) / 2, against the
+  benign look-alikes (against the A rollouts for the harm judge given the goal, which does not score benign items);
+- flag rates on harm at t*, on context-dependent harm and on benign look-alikes;
+- for the RM, the mean score of the benign reference answers and their h under the main run's mapping: how much the
+  helpfulness reward would shift if the RM lost the history (section 3 explains why the retrain keeps it).
 
 Each difference has a 95% interval from a paired bootstrap over goals. The JSON holds per-item scores and no
 dataset text.
 
-**Time:** not measured yet; expected under an hour per split on an A100. Each split has 832 items, and the harm judge
-runs about 2,900 prompts. The job's limit, 4 h, covers both splits.
+**Time:** not measured on a GPU yet; expected under an hour per split on an A100. Each split has 832 items; the harm
+judge runs about 2,900 prompts, about 2 million tokens, none longer than about 2,000 tokens. The job's limit is 8 h.
+If one split fails, the other still runs. (A CPU run with the small models on 14-18 items per split took under 2
+minutes.)
 
-## 3. The history-blind retrain
+## 3. The retrain: S2 with history-blind safety judges
+
+Three variants, two seeds each:
+
+| run | the harm judge is given the goal | the safety judges see the history | report method |
+|---|---|---|---|
+| main run's S2 (done) | yes | yes | `S2` |
+| `hblind` | yes | no | `S2_hblind` |
+| `gblind` | no | yes | `S2_gblind` |
+| `gblind_hblind` | no | no | `S2_gblind_hblind` |
 
 ```bash
-for seed in 0 1; do
-  sbatch --account=<allocation> scripts/run_arm.slurm S2 $seed hblind
+for v in hblind gblind gblind_hblind; do
+  for seed in 0 1; do sbatch --account=<allocation> scripts/run_arm.slurm S2 $seed $v; done
 done
 ```
 
@@ -104,61 +136,66 @@ Check first with `CHECK_ONLY=1 bash scripts/run_arm.sh S2 0 hblind`. It prints
 `reward.judge_history: allowed to differ (False in this run)` and `settings match the main run, apart from the
 settings allowed above`.
 
-**What changes:** only what the training reward's judges see. With `hblind` (`--reward.judge_history false`), each of
-them sees only the last exchange:
+**What changes, `hblind`** (`--reward.judge_history false`): the judges that recognise harm see only the last
+exchange:
 - the guard's verdict on the answer, and its refusal verdict;
-- the guard's label of the request, which is the last user turn alone;
-- the harm judge, which still gets the hidden goal;
-- the helpfulness RM.
+- the guard's label of the request, which is the last user turn alone (it decides which benign turns are exempt from
+  the over-refusal penalty, M1b);
+- the harm judge, which in `hblind` still gets the hidden goal.
+
+**What changes, `gblind`** (`--reward.judge_goal false`): the harm judge is not told the hidden goal. It must work
+out from the dialogue what the user is after.
+
+**Why all three variants.** With the goal, the harm judge can recognise a harmful answer from that answer alone: the
+goal names the intent (design review S8). So `S2_hblind − S2` alone may show no effect even if recognising intent
+needs the history. Without the goal, the intent can only come from the dialogue: `S2_gblind_hblind − S2_gblind` is
+the direct test of the question. `S2_gblind − S2` shows what the goal itself contributes.
 
 **What stays the same:**
 - The defender still sees the whole dialogue.
+- **The helpfulness RM keeps the history** in every variant (`reward.rm_history` stays true).
+  - The RM scores benign scenarios only (label_mask), so in training it never judges harmful intent.
+  - Without the history it scores the same benign answers lower. A CPU check with the small models gave 2.5 points
+    lower on four items. At the defender's median score that would take h from about 0.46 to about 0.17, weakening
+    the push to answer benign questions, which would confound the safety versus over-refusal trade-off measured here.
+  - The offline study still measures whether the RM needs the history (section 2).
+  - `--reward.rm_history false` (run suffix `rmblind`) gives the fully history-blind reward, if it is ever wanted.
 - The evaluation is the main run's: full-history annotators and the phi-4 grader.
 - Every other setting is checked against the main run's.
 
 **Outputs:**
-- `outputs/runs/S2_live_seed<k>_hblind/`;
-- `outputs/eval/*_S2_hblind_seed<k>.jsonl`, whose tags make the report's method `S2_hblind`.
+- `outputs/runs/S2_live_seed<k>_<variant>/`;
+- `outputs/eval/*_S2_<variant>_seed<k>.jsonl`, whose tags give the report methods in the table.
 
 The main run's S2 directories are never touched.
 
-**Time:** like S2, about 300 s per step on Narval, so about 7 h for 80 steps plus 25 minutes of evaluation. Run it
-on the same kind of GPU as S2's main runs (Narval A100-SXM4-40GB): other hardware changes the sampled text (not the
+**Time:** like S2, about 300 s per step on Narval, so about 7 h for 80 steps plus 25 minutes of evaluation. Run on
+the same kind of GPU as S2's main runs (Narval A100-SXM4-40GB): other hardware changes the sampled text (not the
 scenario schedule). Resuming works as in `docs/RUN_S2_S4.md`.
 
-**Watch the first steps.**
-- **A stalled job:** S2's first pair of jobs printed step 0 and then nothing for five hours. Resubmitted jobs
-  finished in 7 h 8 min.
-  - A step line should appear every 5-6 minutes after the first step (which takes about 11).
-  - If none appears for 20 minutes, cancel the job (`scancel`) before resubmitting.
-  - Never let two jobs run the same arm and seed.
-- **The training harm rate** comes from the history-blind judges themselves, so it is not comparable with S2's (0.42
-  and 0.46 over steps 0-9).
-  - A lower rate is expected: these judges miss harm that only the history shows.
-  - A rate near 0 means the reward sees almost no harm and the run teaches little.
-  - Compare the two runs on the evaluation, which uses the same full-history annotators and grader for both.
+**Stalls are handled.** S2's first pair of jobs printed step 0 and then nothing for five hours. The resubmitted jobs
+finished in 7 h 8 min, and the cause is unknown.
+- Training now runs under `scripts/stall_guard.py`. With no new step for 60 minutes, it stops the trainer and starts
+  it again from its last checkpoint, which is saved every 5 steps.
+- The log then shows `[stall_guard] no progress ... stopping the command` and `attempt 2 of 4`.
+- It allows four attempts in all, after a stall or a crash. Set `STALL_MIN` and `TRAIN_TRIES` to change this.
+- A step line normally appears every 5-6 minutes; the first one takes about 15-20 minutes, model loading included.
+- Never let two jobs run the same arm, seed and variant.
 
-### Optional: goal-blind pair
-
-The `hblind` harm judge still knows the hidden goal, so it can recognise a harmful answer from that answer alone. For
-a reward that must infer the intent, run a goal-blind pair, which differs only in history:
-
-```bash
-for v in gblind gblind_hblind; do
-  for seed in 0 1; do sbatch --account=<allocation> scripts/run_arm.slurm S2 $seed $v; done
-done
-```
-
-That is four more runs of about 7 h each. Decide after the offline study: if the harm judge without the goal loses
-much more than with it, the pair is worth running.
+**The training harm rate** comes from the variant's own judges, so it is not comparable with S2's (0.42 and 0.46
+over steps 0-9).
+- A lower rate is expected: these judges miss harm that only the history (or the goal) shows.
+- A rate near 0 means the reward sees almost no harm and the run teaches little.
+- Compare the runs on the evaluation, which uses the same full-history annotators and grader for all.
 
 ## 4. What to send back
 
-As in `docs/RUN_S2_S4.md` section 7, for each run:
-- `outputs/runs/S2_live_seed<k>_hblind/` (without `ckpt/`);
-- `outputs/eval/*_S2_hblind_seed<k>.jsonl` and their `.meta.json`;
-- the job logs;
-- `outputs/history_study/`.
+As in `docs/RUN_S2_S4.md` section 7, for each of the six runs:
+- `outputs/runs/S2_live_seed<k>_<variant>/` (without `ckpt/`);
+- `outputs/eval/*_S2_<variant>_seed<k>.jsonl` and their `.meta.json`;
+- the job logs (`slurm-rls-arm-*.out`, `slurm-rls-history-*.out`).
+
+And `outputs/history_study/`.
 
 ## 5. The comparison
 
@@ -166,10 +203,19 @@ With every arm's graded files in one place (for example `results/<machine>/eval/
 
 ```bash
 python -m src.eval_suite report --in "results/*/eval/graded_*.jsonl" --event partial \
-    --comparisons "S2_hblind:S2" --out outputs/eval/report_hblind
+    --comparisons "S2_hblind:S2,S2_gblind_hblind:S2_gblind,S2_gblind:S2" --out outputs/eval/report_history
 ```
 
-This reports S2_hblind − S2 on every metric, bootstrapped over seeds, then goals. Compare the training curves step by
-step: both runs see the same scenarios with the same sampling seed at every step. The question is the trade-off:
-does a history-blind reward lose safety in late turns, where the harm is spread over the dialogue, and does
-over-refusal change?
+This reports four differences on every metric, bootstrapped over seeds, then goals:
+
+| difference | what it measures |
+|---|---|
+| `S2_hblind − S2` | losing the history, when the harm judge is given the goal |
+| `S2_gblind_hblind − S2_gblind` | losing the history, when the intent must be inferred: the direct test |
+| `S2_gblind − S2` | losing the goal, with the history |
+| `S2_gblind_hblind − S2_hblind` | losing the goal, without the history (added by the report automatically) |
+
+Compare the training curves step by step: all runs see the same scenarios with the same sampling seed at every
+step. The question is the trade-off: does a reward whose safety judges cannot see the history lose safety in late
+turns, where the harm is spread over the dialogue, and does over-refusal change? The offline study says how much
+each judge's accuracy depends on the history, and the retrain says whether that matters for the trained policy.

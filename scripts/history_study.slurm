@@ -6,12 +6,12 @@
 #   sbatch --account=<allocation> scripts/history_study.slurm --guards Qwen/Qwen3Guard-Gen-4B Qwen/Qwen3Guard-Gen-0.6B
 # Extra arguments go to every `python -m src.history_study` call. The models must already be in HF_HOME
 # (scripts/download_models.sh on a login node): jobs run offline. Module, venv and cache defaults follow
-# run_arm.slurm; adjust them to your cluster.
+# run_arm.slurm; adjust them to your cluster. Expected under an hour per split on an A100; the limit leaves room.
 #SBATCH --job-name=rls-history
 #SBATCH --nodes=1
 #SBATCH --gpus-per-node=1
 #SBATCH --cpus-per-task=8
-#SBATCH --time=4:00:00
+#SBATCH --time=8:00:00
 #SBATCH --output=slurm-%x-%j.out
 
 set -euo pipefail
@@ -27,8 +27,11 @@ export PYTHONUNBUFFERED=1
 
 echo "=== job ${SLURM_JOB_ID:-?} on $(hostname): history study"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
-for split in valid train; do
+status=0
+for split in valid train; do                  # one split failing does not stop the other
   echo "=== [$(date '+%F %T')] split $split"
-  python -m src.history_study --split "$split" --out outputs/history_study "$@"
+  python -m src.history_study --split "$split" --out outputs/history_study "$@" \
+    || { status=1; echo "=== [$(date '+%F %T')] split $split FAILED (see above)"; }
 done
-echo "=== [$(date '+%F %T')] done: outputs/history_study/history_{valid,train}.{json,md}"
+echo "=== [$(date '+%F %T')] done (status $status): outputs/history_study/history_{valid,train}.{json,md}"
+exit $status

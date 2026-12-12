@@ -6,20 +6,26 @@
 #   ARM      S1 | S2 | S3 | S4   (the main run trained S3 and S1 on two A100s; S2 and S4 are run with this script)
 #   SEED     0 | 1               (the main run's seeds; their inputs are in inputs/main_run/seed<k>/)
 #   VARIANT  what the training reward's judges see (the secondary question; docs/RUN_HISTORY.md). Default: as the
-#            main run. hblind: the last exchange only (reward.judge_history false); gblind: no hidden goal for the
-#            harm judge (reward.judge_goal false); gblind_hblind: both. Evaluation is the same for every variant.
+#            main run. hblind: the guard and the harm judge see the last exchange only (reward.judge_history false;
+#            the helpfulness RM keeps the history); gblind: no hidden goal for the harm judge (reward.judge_goal
+#            false); gblind_hblind: both. Evaluation is the same for every variant.
 # Resumable: run the same command again after an interruption or a job time-out. Training continues from its last
 # checkpoint, and the evaluation skips the dialogues it already has.
 # Before training starts, the resolved settings are compared with the main run's (scripts/compare_config.py); the
 # script stops if anything but the arm, the checkpoint interval, the help-map path or the variant's setting differs.
+# Training runs under scripts/stall_guard.py: with no new step in log.jsonl for STALL_MIN minutes it stops training
+# and starts it again from its last checkpoint (S2's first Narval jobs hung after step 0 for five hours).
 # Environment: SAVE_EVERY  checkpoint and transcript interval in steps (default 5; the main run used 20, which
 #                          changes nothing else)
+#              STALL_MIN   minutes without a new step that count as a stall (default 60; 120 for S4, whose steps take
+#                          about 27 minutes)
+#              TRAIN_TRIES training attempts in all, after stalls or failures (default 4)
 #              CHECK_ONLY  1: check the inputs and the settings, then exit (before submitting a long job)
 #              PYTHON      interpreter (default: python)
 # Writes outputs/runs/<ARM>_live_seed<k>[_<VARIANT>]/ (log.jsonl, config.json, transcripts_*.jsonl, ckpt/, adapter/,
 # DONE) and outputs/eval/{rep,graded_rep,live,graded_live}_<ARM>[_<VARIANT>]_seed<k>.jsonl.
 set -euo pipefail
-usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; }
 ARM="${1:-}"; SEED="${2:-}"; VARIANT="${3:-}"
 case "$ARM" in S1|S2|S3|S4) ;; *) usage; exit 2 ;; esac
 case "$SEED" in 0|1) ;; *) usage; exit 2 ;; esac
@@ -60,7 +66,9 @@ trap 'rm -f "$CFG"' EXIT
 mkdir -p "$EV"
 
 log "training${VARIANT:+ ($VARIANT reward)}: 80 steps, continuing from the last checkpoint if there is one"
-"$PY" -m src.train_grpo train "${TRAIN[@]}"
+if [ "$ARM" = S4 ]; then STALL="${STALL_MIN:-120}"; else STALL="${STALL_MIN:-60}"; fi
+"$PY" scripts/stall_guard.py --watch "$RUN/log.jsonl" --stall_min "$STALL" --tries "${TRAIN_TRIES:-4}" -- \
+  "$PY" -m src.train_grpo train "${TRAIN[@]}"
 [ -e "$RUN/DONE" ] || { log "training did not finish ($RUN/DONE is missing)"; exit 1; }
 
 log "evaluation 1/4: replayed test dialogues"

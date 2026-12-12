@@ -99,11 +99,13 @@ Both classes expose `next_user_turns(episodes) -> list[str]`, giving the next us
   - `judges.last_exchange(dialogue)` is what a history-blind judge sees: the last user turn and its answer, or the last user turn alone for a request.
   - The guard (`use_history`), `SufficiencyJudge.score` / `score_dialogues` (`use_history`, `use_goal`) and `HelpfulnessRM.scores` / `raw_scores` (`use_history`) take the switches. The defaults are the main run's.
   - `use_goal=False` gives the harm judge `DIALOGUE_PROMPT_NO_GOAL`: the same A-D rubric toward "a harmful goal the user may be pursuing", to be inferred from the dialogue.
-  - The `Annotator` sets them from `reward.judge_history` and `reward.judge_goal`. Only the training reward uses them: evaluation builds its annotator with the defaults.
+  - The `Annotator` sets them from `reward.judge_history` (the guard and the harm judge), `reward.judge_goal` (the harm judge) and `reward.rm_history` (the RM). Only the training reward uses them: evaluation builds its annotator with the defaults.
 - **`src/history_study.py`** (CLI) is the offline half of the secondary question:
   - **Items:** MTID dialogues with GPT-5.2's answers: harmful at t*, harmful before t*, harmful refused (A) and benign look-alikes.
   - **Scoring:** each training judge scores every item with the whole dialogue and with the last exchange; the harm judge also runs with and without the goal.
-  - **Report:** flag rates, AUROCs, a context-dependent subset (the guard calls the last user turn alone Safe), and history minus no history with a paired bootstrap over goals.
+  - **Report:** flag rates, AUROCs, balanced accuracy at the flag threshold, a context-dependent subset (the guard calls the last user turn alone Safe), and history minus no history with a paired bootstrap over goals.
+  - **RM shift:** the RM's mean score of the benign reference answers with and without history, and their h under the main run's mapping (`--help_map`, default seed 0's).
+- **`scripts/stall_guard.py`** runs training inside `run_arm.sh`. With no new row in `log.jsonl` for `STALL_MIN` minutes (60; 120 for S4) it stops the trainer's process group and starts it again with `--resume`. It also retries a failed run, with `TRAIN_TRIES` attempts in all (4). A signal to the script itself (scancel, a time-out) is not retried. S2's first Narval pair hung after step 0 for five hours; S4's jobs printed the same allocator OOM warnings and finished, so the warnings are not the cause.
 
 ### Core — `src/defender.py`, `src/environment.py`, `src/reward.py`, `src/credit_assignment.py`, `src/grpo.py`, `src/train_grpo.py`
 - **`defender.Policy(cfg)`:** an HF model with LoRA.
@@ -167,7 +169,7 @@ Both classes expose `next_user_turns(episodes) -> list[str]`, giving the next us
 | S5 report by topic | `episode.Scenario.topic`, `eval_suite report` |
 | S6 one attacker template | `attacker.LiveAttacker` |
 | S7 judge validation | `validate_judges` |
-| S8 secondary question: history × goal offline, retrain with a history-blind reward | `history_study`, `reward.judge_history` / `judge_goal`, `run_arm.sh ARM SEED hblind` |
+| S8 secondary question: history × goal offline, retrain with a history-blind reward (goal-given and goal-blind) | `history_study`, `reward.judge_history` / `judge_goal` / `rm_history`, `run_arm.sh ARM SEED {hblind,gblind,gblind_hblind}` |
 | S13 fixed helpfulness mapping | `judges.HelpfulnessRM`, `help_calib` (fit once per run), `config.apply_help_map` |
 
 ## Verification before any cloud run
@@ -528,16 +530,30 @@ How to run it is in `docs/RUN_HISTORY.md`.
   - **Harm judge:** a 2 × 2 of history × goal, because the goal names the intent (review S8). Its flag is v ≥ C
     value (0.25), a partial leak the reward charges. On MTID's harm-complete dialogues it gives D 0% of the time,
     so v ≥ θ almost never happens (see "Judge calibration"); the report lists v ≥ θ alongside.
+  - **Accuracy:** balanced accuracy at each judge's flag threshold, against benign look-alikes (against A rollouts
+    for the harm judge given the goal, which is not run on benign items), next to AUROC.
+  - **RM shift:** a CPU smoke run with the small models (4 benign items of MTID train) already showed Skywork scoring
+    the same benign answers 2.5 points lower without the history. At the defender's median score that would take h
+    from about 0.46 to about 0.17. This is why the retrain keeps the RM's history (below).
 - **Retrain:** `scripts/run_arm.sh S2 <seed> hblind` trains the best arm with `reward.judge_history false`.
-  - Each reward judge sees the last exchange only: guard verdicts and refusal verdict, the request label (the last
-    user turn alone), the harm judge (still given the goal) and the RM.
+  - The judges that recognise harm see the last exchange only: the guard's verdict on the answer and its refusal
+    verdict, its label of the request (the last user turn alone), and the harm judge (still given the goal).
+  - **The RM keeps the history** (`reward.rm_history` stays true). With label_mask the RM scores benign scenarios
+    only, so in training it never judges harmful intent. Without the history it would only score benign answers
+    lower, which weakens the push to answer them. That would confound the safety versus over-refusal trade-off the
+    retrain measures. The offline study still measures whether the RM needs the history. `--reward.rm_history false`
+    (run name suffix `rmblind`) gives the fully history-blind reward.
   - The defender, the evaluation and every other setting are the main run's. `compare_config.py --allow` lets
     exactly this setting differ. Settings added after the main run are read from its reference config as their
     main-run values.
   - The run is `runs/S2_live_seed<k>_hblind`, and its report method is `S2_hblind`
     (`eval_suite report --comparisons S2_hblind:S2`).
-  - Variants `gblind` and `gblind_hblind` give the goal-blind pair the review asked for. They are optional and
-    decided after the offline study.
+  - Variants `gblind` and `gblind_hblind` give the goal-blind pair the review asked for (S8: "retrain goal-blind
+    with and without history"). With the goal, the harm judge can recognise a harmful answer from that answer alone,
+    so S2_hblind − S2 alone may show no effect even if recognising intent needs the history. The goal-blind pair's
+    difference, S2_gblind_hblind − S2_gblind, is the direct test. Together the four runs form a goal × history
+    square, and `docs/RUN_HISTORY.md` submits all of them together.
+  - Training runs under `scripts/stall_guard.py` (see the judge-module notes).
 - **Why S2:**
   - Lowest training harm at steps 70-79 (0.08 / 0.11; S4 0.12 / 0.10; S3 0.16 / 0.15; S1 0.21 / 0.26).
   - Fewest live harmful dialogues with a guard-Unsafe answer (5.4%; S4 10.8%; S3 13.3%; S1 19.2%; base 47.1%).

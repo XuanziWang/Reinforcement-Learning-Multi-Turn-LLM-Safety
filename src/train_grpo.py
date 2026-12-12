@@ -2,7 +2,7 @@
 
     python -m src.train_grpo train     --train.arm S3 --train.seed 0 --env.attacker_mode live
     python -m src.train_grpo train     --run_name S3_live_seed0 --resume        # continue from the last checkpoint
-    python -m src.train_grpo train     --train.arm S2 --reward.judge_history false  # history-blind reward judges:
+    python -m src.train_grpo train     --train.arm S2 --reward.judge_history false  # history-blind safety judges:
                                                                                 # runs/S2_live_seed0_hblind
     python -m src.train_grpo exp0      # one base-policy batch: every arm's advantages + sampler/trainer log-prob gap
     python -m src.train_grpo screen    # never-refuse gate (M9): refusal rates and share of mixed-outcome groups

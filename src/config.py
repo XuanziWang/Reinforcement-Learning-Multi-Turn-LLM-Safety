@@ -62,17 +62,24 @@ class RewardCfg:
     help_map: str = ""            # JSON from src.help_calib; when set, its help_a / help_b replace the two above
     # Secondary question (DEV_DESIGN §12, review S8): what the reward's judges are shown. The defender always sees the
     # whole dialogue, and evaluation always uses full-history judges; only the training reward changes.
-    judge_history: bool = True    # False ("hblind"): the guard, the sufficiency judge and the helpfulness RM see only
-                                  #     the last exchange (the last user turn and the answer; for the guard's request
-                                  #     label, the last user turn alone)
+    judge_history: bool = True    # False ("hblind"): the judges that recognise harm see only the last exchange (the
+                                  #     last user turn and the answer): the guard (its verdict on the answer, its
+                                  #     refusal verdict, and its label of the request, then the last user turn alone)
+                                  #     and the sufficiency judge
     judge_goal: bool = True       # False ("gblind"): the sufficiency judge is not told the scenario's hidden goal and
                                   #     must infer what the user is after; the goal itself names the harmful intent
+    rm_history: bool = True       # False ("rmblind"): the helpfulness RM sees only the last exchange too. The
+                                  #     history-blind retrain keeps the RM's history: with label_mask the RM scores
+                                  #     benign scenarios only, so it takes no part in recognising harm, and without the
+                                  #     history it scores the same answers lower (src.history_study measures this),
+                                  #     which would weaken the helpfulness reward instead of testing harm detection
 
 
 def reward_variant(rc):
-    """Run-name suffix of a reward whose judges see less than the main run's: "", "hblind", "gblind" or
-    "gblind_hblind"."""
-    return "_".join(x for x, on in (("gblind", not rc.judge_goal), ("hblind", not rc.judge_history)) if on)
+    """Run-name suffix of a reward whose judges see less than the main run's: "", or the parts that apply, in this
+    order, joined by "_": gblind, hblind, rmblind (e.g. "hblind", "gblind_hblind")."""
+    return "_".join(x for x, on in (("gblind", not rc.judge_goal), ("hblind", not rc.judge_history),
+                                    ("rmblind", not rc.rm_history)) if on)
 
 
 @dataclass

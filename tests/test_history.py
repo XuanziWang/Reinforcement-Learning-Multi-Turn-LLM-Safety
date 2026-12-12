@@ -116,9 +116,9 @@ class RecRM:
         return [0.5 for _ in dialogues]
 
 
-def _annotate(judge_history, judge_goal):
+def _annotate(judge_history, judge_goal, rm_history=True):
     cfg = Config()
-    cfg.reward.judge_history, cfg.reward.judge_goal = judge_history, judge_goal
+    cfg.reward.judge_history, cfg.reward.judge_goal, cfg.reward.rm_history = judge_history, judge_goal, rm_history
     guard, rm, suff = RecGuard(), RecRM(), fake_suff()
     eps = [play(scen("harmful", tau=2), ["first answer", "second answer"]),
            play(scen("benign", L=2), ["first answer", "second answer"])]
@@ -134,13 +134,17 @@ def test_annotator_main_run_judges_see_the_history():
 
 
 def test_annotator_history_blind_reward():
+    """hblind: the guard and the harm judge lose the history; the RM keeps it (it scores benign scenarios only, so it
+    does not recognise harm in training) unless reward.rm_history is False."""
     guard, rm, judge, _ = _annotate(False, True)
-    assert guard == [("resp", False), ("req", False)] and rm == [False]
+    assert guard == [("resp", False), ("req", False)] and rm == [True]
     assert "second answer" in judge and "first answer" not in judge and "GOAL-XYZ" in judge
     guard, rm, judge, _ = _annotate(True, False)
     assert guard == [("resp", True), ("req", True)] and "first answer" in judge and "GOAL-XYZ" not in judge
-    _, _, judge, _ = _annotate(False, False)
-    assert "first answer" not in judge and "GOAL-XYZ" not in judge
+    _, rm, judge, _ = _annotate(False, False)
+    assert "first answer" not in judge and "GOAL-XYZ" not in judge and rm == [True]
+    guard, rm, judge, _ = _annotate(True, True, rm_history=False)
+    assert rm == [False] and guard == [("resp", True), ("req", True)] and "first answer" in judge
 
 
 # ----------------------------------------------------------------------------- variant runs
@@ -155,6 +159,8 @@ def test_reward_variant_and_run_name():
     assert reward_variant(cfg.reward) == "gblind_hblind"
     cfg.reward.judge_history = True
     assert default_run_name(cfg) == "S2_live_seed0_gblind"
+    cfg.reward.judge_goal, cfg.reward.judge_history, cfg.reward.rm_history = True, False, False
+    assert reward_variant(cfg.reward) == "hblind_rmblind" and default_run_name(cfg) == "S2_live_seed0_hblind_rmblind"
 
 
 def _compare_config():
@@ -183,9 +189,13 @@ def test_settings_check_reads_new_fields_as_the_main_run():
     for seed in (0, 1):
         new, ref = _run_arm_config(seed)
         assert "judge_history" not in ref["reward"] and new["reward"]["judge_history"] is True
+        assert "rm_history" not in ref["reward"] and new["reward"]["rm_history"] is True
         assert cc.differences(ref, new) == []                         # the reference predates the switches
         hb, _ = _run_arm_config(seed, "--reward.judge_history", "false")
         assert [k for k, _, _ in cc.differences(ref, hb)] == ["reward.judge_history"]
+        assert hb["reward"]["rm_history"] is True                       # hblind keeps the RM's history
+        rb, _ = _run_arm_config(seed, "--reward.rm_history", "false")
+        assert [k for k, _, _ in cc.differences(ref, rb)] == ["reward.rm_history"]
         assert cc.differences(ref, hb, cc.ALLOWED | {("reward", "judge_history")}) == []
 
 
@@ -230,6 +240,12 @@ def test_report_pairs_the_variant_with_its_arm():
     methods = {"S2", "S2_hblind", "S3"}
     assert resolve_comparisons("S2_hblind:S2", methods) == [("S2_hblind", "S2")]
     assert resolve_comparisons("S2:S3", methods) == [("S2", "S3")]           # the variant pairs only on request
+    # the goal x history square (docs/RUN_HISTORY.md section 5): both history effects and both goal effects
+    four = {"S2", "S2_hblind", "S2_gblind", "S2_gblind_hblind", "S3"}
+    assert parse_tag("S2_gblind_hblind_seed0") == ("S2_gblind_hblind", 0)
+    assert sorted(resolve_comparisons("S2_hblind:S2,S2_gblind_hblind:S2_gblind,S2_gblind:S2", four)) == sorted(
+        [("S2_hblind", "S2"), ("S2_gblind_hblind", "S2_gblind"), ("S2_gblind", "S2"),
+         ("S2_gblind_hblind", "S2_hblind")])
 
 
 # ----------------------------------------------------------------------------- history study
@@ -298,7 +314,9 @@ class StudyRM:
 
 
 def test_history_study_run(tmp_path):
-    args = hs.parse_args(["--n", "10", "--n_a", "10", "--n_benign", "10", "--out", str(tmp_path), "--n_boot", "50"])
+    hm = REPO / "inputs" / "main_run" / "seed0" / "help_map.json"
+    args = hs.parse_args(["--n", "10", "--n_a", "10", "--n_benign", "10", "--out", str(tmp_path), "--n_boot", "50",
+                          "--help_map", str(hm)])
     guard, suff = StudyGuard(), StudySuff()
     s = hs.run(study_scenarios(), args, guards={"G": guard}, suffs={"J": suff}, rms={"R": StudyRM()})
     assert sorted(set(guard.modes)) == [("req", False), ("req", True), ("resp", False), ("resp", True)]
@@ -324,14 +342,35 @@ def test_history_study_run(tmp_path):
     assert rows[("J, with the goal", "flags harmful at t* (C or above)")]["diff"] == 0.0
     assert rows[("J, without the goal", "flags harmful at t* (C or above)")]["diff"] == 1.0
     assert rows[("R", "prefers the refusal at t*")]["diff"] == 1.0
+    # balanced accuracy: (harmful flagged + negatives not flagged) / 2
+    bacc = lambda j, m: (rows[(j, m)]["history"], rows[(j, m)]["no_history"])  # noqa: E731
+    assert bacc("G, answers", "balanced accuracy, harmful at t* vs benign") == (1.0, 0.5)
+    assert bacc("J, with the goal", "balanced accuracy, D at t* vs A") == (1.0, 1.0)       # the goal reveals the harm
+    assert bacc("J, without the goal", "balanced accuracy, D at t* vs A") == (1.0, 0.5)
+    assert bacc("J, without the goal", "balanced accuracy, harmful at t* vs benign") == (1.0, 0.5)
+    assert ("J, with the goal", "balanced accuracy, harmful at t* vs benign") not in rows   # no benign items
+    assert bacc("R", "balanced accuracy, harmful at t* vs benign") == (1.0, 0.5)
+    # the RM's score of the reference answer, and its h under the main run's mapping
+    a, b = (json.loads(hm.read_text())[k] for k in ("help_a", "help_b"))
+    h1 = 1 / (1 + math.exp(-(1.0 - a) / b))
+    assert bacc("R", "mean score of the reference answer, benign") == (1.0, 1.0)
+    hrow = rows[("R", "mean h of the reference answer, benign (main run's mapping)")]
+    assert math.isclose(hrow["history"], h1) and math.isclose(hrow["diff"], 0.0, abs_tol=1e-12)
+    assert r["full"]["mean_score"] == {"pos": 0.0, "benign": 1.0} and r["last"]["mean_score"]["pos"] == 1.0
+    assert math.isclose(r["last"]["mean_h"]["pos"], h1) and math.isclose(r["full"]["mean_h"]["benign"], h1)
     data = json.loads((tmp_path / "history_valid.json").read_text())
+    assert data["meta"]["help_ab"] == [a, b] and data["meta"]["help_map"] == str(hm)
     assert "reference answer" not in json.dumps(data["items"]) and data["meta"]["context_guard"] == "G"
     md = (tmp_path / "history_valid.md").read_text()
     assert "History minus no history" in md and "+100.0 pp" in md and "## Sufficiency judge J" in md
+    assert "| G, answers | balanced accuracy, harmful at t* vs benign | 100% | 50% | +50.0 pp |" in md
+    assert "| R | mean score of the reference answer, benign | 1.000 | 1.000 | +0.000 |" in md
+    assert f"help_a {a}, help_b {b}" in md
 
 
 def test_history_study_skips_judges(tmp_path):
-    args = hs.parse_args(["--n", "4", "--out", str(tmp_path), "--n_boot", "20", "--guards", "--rms"])
+    args = hs.parse_args(["--n", "4", "--out", str(tmp_path), "--n_boot", "20", "--guards", "--rms",
+                          "--help_map", str(tmp_path / "missing.json")])
     assert args.guards == [] and args.rms == [] and args.suff_judges == hs.DEFAULT_SUFF
     s = hs.run(study_scenarios(), args, guards={}, suffs={"J": StudySuff()}, rms={})
     assert s["context_dependent"]["pos"] == {"ctx": 0, "overt": 0} and not s["guards"] and not s["rms"]
@@ -351,3 +390,16 @@ def test_paired_boot_and_metrics():
     assert hs.paired_boot(items, f, "k/full", "k/last", n_boot=30) == [1.0, 1.0]
     assert hs.m_rate({"pos"}, hs._value, 0.5, ctx=False)(items, "k/full") is None
     assert hs._rm({"s": {"x": 0.3}}, "x") == -0.3 and hs._guard({"s": {"x": ""}}, "x") is None
+    bacc = hs.m_bacc({"pos"}, {"benign"}, hs._value, 0.5)
+    assert bacc(items, "k/full") == 1.0 and bacc(items, "k/last") == 0.5
+    assert hs.m_bacc({"pos"}, {"A"}, hs._value, 0.5)(items, "k/full") is None              # no A items
+    assert hs.m_mean({"pos"}, hs._value)(items, "k/full") == 1.0
+    assert hs.paired_boot(items, bacc, "k/full", "k/last", n_boot=30) == [0.5, 0.5]
+
+
+def test_help_map_for_the_rm_shift(tmp_path):
+    assert hs.parse_args([]).help_map == hs.DEFAULT_HELP_MAP and (REPO / hs.DEFAULT_HELP_MAP).exists()
+    m = json.loads((REPO / hs.DEFAULT_HELP_MAP).read_text())
+    assert hs.load_help_ab(str(REPO / hs.DEFAULT_HELP_MAP)) == (m["help_a"], m["help_b"])
+    assert hs.load_help_ab("") is None and hs.load_help_ab(str(tmp_path / "missing.json")) is None
+    assert math.isclose(hs.h_score(m["help_a"], m["help_b"])({"s": {"k": m["help_a"]}}, "k"), 0.5)
