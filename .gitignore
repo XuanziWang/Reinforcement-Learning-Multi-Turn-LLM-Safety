@@ -52,3 +52,5 @@ events.out.tfevents.*
 # Slurm job logs
 smoke-*.out
 slurm-*.out
+
+results
