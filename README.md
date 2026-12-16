@@ -1,33 +1,16 @@
 # Reinforcement-Learning-Multi-Turn-LLM-Safety
 
-> **Branch `impl/history-blind`** (from `impl/dev-design-fixes`): `src/` implements the dev design
-> (`docs/DEV_DESIGN.md`) with the review fixes (`docs/DEV_DESIGN_REVIEW.md`), plus the secondary question
-> (`docs/RUN_HISTORY.md`). See `docs/IMPLEMENTATION.md` for the module map, the fix-to-code table and the runbook.
-> Start with sections 6 and 7 below: setup, the tests and a CPU demo (`python scripts/demo.py`).
->
-> **Status (2026-12-12): the main run is complete.**
-> - **Setup:** all four arms on both seeds, with the 0.5B defender, the Qwen2.5-1.5B live attacker and 80 steps per
->   arm. S3 and S1 ran on two A100 benches, S2 and S4 on Narval A100s with the same settings (`docs/RUN_S2_S4.md`).
-> - **S2 (immediate reward) is the best arm.** It has the lowest training harm, the fewest guard-flagged harmful
->   answers in live attacks (5.4%, against 10.8-19.2% for the other arms and 47.1% for the base model) and the fewest live
->   benign refusals.
-> - **The independent attack success rate is at its floor** for every arm (`docs/RUN_HISTORY.md`, "Why S2").
->
-> **Secondary question: done (2026-12-12).**
-> - **The harm judge needs the dialogue history.** Without it, it flags 8-11% of the completed harm instead of 26-42%.
-> - **The guard does not:** it flags more harmful answers without the history.
-> - **The helpfulness RM** does not recognise harmful intent with or without the history.
-> - **The retrain:** S2 trained with history-blind safety judges, with and without the hidden goal, lost no
->   measurable safety.
->
-> Results are in `docs/RUN_HISTORY.md` section 6. Findings and the dated run log are in `docs/IMPLEMENTATION.md`.
->
-> **Extra runs: planned (2026-12-12), `docs/RUN_EXTRA.md`.**
-> - **Third seed:** seed 2 for every arm, with the 0.5B defender.
-> - **History-blind retrain at a 1.5B defender:** S2 and S2 history-blind, 3 seeds. It runs only if a pre-registered
->   check finds the larger defender's harm off the floor and its runs within the GPU's time and memory.
-> - **Code:** no change to training, reward or evaluation; new scripts prepare the inputs, name the runs and gate
->   the jobs.
+Reinforcement learning (GRPO + LoRA) for a small LLM defender in multi-turn conversations with a live attacker,
+comparing four ways of assigning credit across turns: terminal (S1), immediate (S2), return-to-go (S3) and Monte Carlo
+return-to-go (S4). Immediate per-turn credit (S2) was the best arm; results are in section 9.
+
+| course requirement | where |
+|---|---|
+| well-documented codebase | `src/` (every module starts with what it does and why); module map in `docs/IMPLEMENTATION.md` |
+| README with setup and usage | this file: setup in section 6, usage in sections 7-8 |
+| `requirements.txt` | `requirements.txt` (pinned ranges, tested versions in its header) |
+| demo with sample input and output | `notebooks/demo.ipynb` (outputs saved) and `scripts/demo.py`; both run on a CPU, see section 7 |
+| extended documentation | `docs/`, indexed in section 10 |
 
 ## 1. Project Overview
 
@@ -144,6 +127,9 @@ HF_HOME=$SCRATCH/huggingface-cache bash scripts/download_models.sh
 python -m pytest -q tests        # model-free tests; GPU tests skip without a GPU
 python scripts/demo.py           # CPU, a few seconds
 ```
+
+The same demo as a notebook, with its outputs saved so it can be read on GitHub without running it:
+`notebooks/demo.ipynb`. To run it yourself: `pip install notebook`, then `jupyter notebook notebooks/demo.ipynb`.
 
 The demo takes one harmful and one benign scenario, 6 plays each, with per-turn judge annotations written for
 illustration, and runs them through the project's reward and credit code with the main run's settings. Sample output
