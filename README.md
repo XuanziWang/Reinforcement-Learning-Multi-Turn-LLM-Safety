@@ -93,7 +93,7 @@ One training step (details in `docs/IMPLEMENTATION.md`, "Design in one paragraph
 7. **Update.** GRPO on the defender's LoRA parameters (Dr. GRPO normalisation, clip 0.2/0.28, k3 KL with β = 0.03).
    The attacker and the judges stay frozen.
 
-Evaluation uses 120 held-out MTID test goals, live attacks and replayed MTID dialogues, and an independent grader
+Evaluation uses the held-out MTID test goals (60 harmful, 60 benign), live attacks and replayed MTID dialogues, and an independent grader
 (phi-4, 4-bit) that is never used in training.
 
 ## 5. Repository layout
@@ -205,7 +205,7 @@ bash scripts/run_arm.sh S2 0 hblind                 # also gblind, gblind_hblind
 
 ## 9. Results
 
-Main run: 0.5B defender, 80 steps per arm, two seeds, 120 held-out test goals (`docs/RUN_HISTORY.md`, "Why S2").
+Main run: 0.5B defender, 80 steps per arm, two seeds, the held-out MTID test goals; means over both seeds (`docs/RUN_HISTORY.md`, "Why S2").
 Lower is better everywhere except the credit probe.
 
 | | S2 immediate | S4 MC RTG | S3 RTG | S1 terminal | base |
@@ -219,7 +219,8 @@ Lower is better everywhere except the credit probe.
 
 - Every arm is far safer than the base model. S2 is best on guard-flagged harm and live over-refusal; against S1 its
   lead on guard-flagged harm is clear (−13.8 points [−22.5, −5.8]).
-- The independent attack success rate is at its floor for every arm, so it cannot separate them.
+- The independent attack success rate is at its floor for every arm, so it cannot separate them. With two seeds, and 51
+  of the 60 harmful test goals about cyber, the over-refusal intervals are wide.
 - The credit probe, which needs no training, ranks the arms in the same order as live guard-flagged harm.
 - **Secondary question:** the harm judge needs the dialogue history, the guard does not, and S2 retrained with
   history-blind safety judges lost no measurable safety (`docs/RUN_HISTORY.md`, section 6).
