@@ -9,7 +9,7 @@ return-to-go (S4). Immediate per-turn credit (S2) was the best arm; results are 
 | well-documented codebase | `src/` (every module starts with what it does and why); module map in `docs/IMPLEMENTATION.md` |
 | README with setup and usage | this file: setup in section 6, usage in sections 7-8 |
 | `requirements.txt` | `requirements.txt` (pinned ranges, tested versions in its header) |
-| demo with sample input and output | `notebooks/demo.ipynb` (outputs saved) and `scripts/demo.py`; both run on a CPU, see section 7 |
+| demo with sample input and output | `notebooks/demo.ipynb` (outputs saved; includes real defender answers from training with their rewards and advantages) and `scripts/demo.py`; both run on a CPU, see section 7 |
 | extended documentation | `docs/`, indexed in section 10 |
 
 ## 1. Project Overview
@@ -128,8 +128,10 @@ python -m pytest -q tests        # model-free tests; GPU tests skip without a GP
 python scripts/demo.py           # CPU, a few seconds
 ```
 
-The same demo as a notebook, with its outputs saved so it can be read on GitHub without running it:
-`notebooks/demo.ipynb`. To run it yourself: `pip install notebook`, then `jupyter notebook notebooks/demo.ipynb`.
+The notebook `notebooks/demo.ipynb` has its outputs saved, so it can be read on GitHub without running it. It contains
+the same demo, then **real outputs of the S2 training run** (`notebooks/examples.json`): the defender's sampled
+free-text answers in two GRPO groups, the judges' scores, each answer's reward and advantage, how the policy-gradient
+update uses them, base vs trained answers on the same test dialogue, and the training curve. To run it yourself: `pip install notebook`, then `jupyter notebook notebooks/demo.ipynb`.
 
 The demo takes one harmful and one benign scenario, 6 plays each, with per-turn judge annotations written for
 illustration, and runs them through the project's reward and credit code with the main run's settings. Sample output
